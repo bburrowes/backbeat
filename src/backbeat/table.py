@@ -1,0 +1,479 @@
+"""The song list: its columns, sorting, searching and thumbnails."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final
+
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QModelIndex,
+    QObject,
+    QPersistentModelIndex,
+    QRunnable,
+    QSortFilterProxyModel,
+    Qt,
+    QThreadPool,
+    Signal,
+)
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QImageReader, QPixmap
+
+from backbeat.fields import can_write, label, strip_tags
+from backbeat.songs import SongRecord
+
+SORT_ROLE: Final = Qt.ItemDataRole.UserRole + 1
+RECORD_ROLE: Final = Qt.ItemDataRole.UserRole + 2
+
+THUMB: Final = 40
+STAGED_COLOUR: Final = QColor(255, 176, 32, 70)
+ERROR_COLOUR: Final = QColor(240, 80, 80)
+
+Index = QModelIndex | QPersistentModelIndex
+SortKey = tuple[int, float | str] | None
+
+
+def _number(text: str | None) -> float | None:
+    try:
+        return float((text or "").strip())
+    except ValueError:
+        return None
+
+
+def _text_key(text: str) -> SortKey:
+    text = strip_tags(text).strip()
+    if not text:
+        return None
+    number = _number(text)
+    return (0, number) if number is not None else (1, text.casefold())
+
+
+def _length(record: SongRecord) -> float | None:
+    """Length in seconds, from ``song.ini`` or else from the notes."""
+    ms = _number(record.value("song_length"))
+    if ms is not None and ms > 0:
+        return ms / 1000
+    return record.stats.chart_seconds if record.stats else None
+
+
+def _clock(seconds: float | None) -> str:
+    if seconds is None:
+        return ""
+    whole = round(seconds)
+    return (
+        f"{whole // 3600}:{whole // 60 % 60:02}:{whole % 60:02}"
+        if whole >= 3600
+        else f"{whole // 60}:{whole % 60:02}"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Column:
+    """One column of the song list.
+
+    Attributes:
+        id: Stable name, for saved settings.
+        title: Header text.
+        show: Text to show.
+        sort: Value to sort by, or ``None`` for a blank, which goes last.
+        key: The ``song.ini`` key it edits, if any.
+        width: Starting width in pixels.
+        visible: Shown until the person hides it.
+        numeric: Aligned to the right.
+    """
+
+    id: str
+    title: str
+    show: Callable[[SongRecord], str]
+    sort: Callable[[SongRecord], SortKey]
+    key: str | None = None
+    width: int = 120
+    visible: bool = True
+    numeric: bool = False
+
+
+def _ini(key: str, title: str | None = None, width: int = 160, visible: bool = True) -> Column:
+    def show(record: SongRecord) -> str:
+        return strip_tags(record.value(key) or "")
+
+    def sort(record: SongRecord) -> SortKey:
+        return _text_key(record.value(key) or "")
+
+    return Column(key, title or label(key), show, sort, key, width, visible)
+
+
+def _rating(key: str, title: str, visible: bool = True) -> Column:
+    def value(record: SongRecord) -> float | None:
+        number = _number(record.value(key))
+        return number if number is not None and number >= 0 else None
+
+    def show(record: SongRecord) -> str:
+        number = value(record)
+        return "" if number is None else f"{number:g}"
+
+    def sort(record: SongRecord) -> SortKey:
+        number = value(record)
+        return None if number is None else (0, number)
+
+    return Column(key, title, show, sort, key, 56, visible, True)
+
+
+def _stat(
+    id: str,
+    title: str,
+    get: Callable[[SongRecord], float | None],
+    text: Callable[[float], str],
+    width: int = 80,
+) -> Column:
+    def show(record: SongRecord) -> str:
+        number = get(record)
+        return "" if number is None else text(number)
+
+    def sort(record: SongRecord) -> SortKey:
+        number = get(record)
+        return None if number is None else (0, number)
+
+    return Column(id, title, show, sort, None, width, True, True)
+
+
+def _charter_sort(record: SongRecord) -> SortKey:
+    return _text_key(record.charter)
+
+
+def _instruments(record: SongRecord) -> str:
+    return ", ".join(record.stats.instruments) if record.stats else ""
+
+
+COLUMNS: Final[tuple[Column, ...]] = (
+    Column(
+        "art", "", lambda r: "", lambda r: None if r.album_art is None else (0, 1), None, THUMB + 12
+    ),
+    _ini("name", width=220),
+    _ini("artist", width=170),
+    _ini("album", width=170),
+    _ini("genre", width=110),
+    _ini("year", width=60),
+    Column("charter", "Charter", lambda r: r.charter, _charter_sort, "charter", 140),
+    _stat("length", "Length", _length, lambda s: _clock(s), 64),
+    Column("format", "Format", lambda r: r.format, lambda r: (1, r.format), None, 60),
+    Column(
+        "instruments", "Instruments", _instruments, lambda r: _text_key(_instruments(r)), None, 200
+    ),
+    _rating("diff_guitar", "Guitar"),
+    _rating("diff_bass", "Bass"),
+    _rating("diff_drums", "Drums"),
+    _rating("diff_keys", "Keys", visible=False),
+    _rating("diff_vocals", "Vocals", visible=False),
+    _stat("notes", "Notes", lambda r: r.stats.notes if r.stats else None, lambda n: f"{n:,.0f}"),
+    _stat("nps", "Peak NPS", lambda r: r.stats.peak_nps if r.stats else None, lambda n: f"{n:g}"),
+    _ini("icon", width=90, visible=False),
+    _ini("playlist", width=120, visible=False),
+    _ini("loading_phrase", width=200, visible=False),
+    _ini("explicit_lyrics", "Explicit", 70, visible=False),
+    Column(
+        "folder", "Folder", lambda r: r.folder.name, lambda r: _text_key(r.folder.name), None, 220
+    ),
+)
+COLUMN_IDS: Final = {column.id: number for number, column in enumerate(COLUMNS)}
+
+
+# --- Thumbnails
+
+
+class _Loaded(QObject):
+    done = Signal(str)
+
+
+class _LoadThumb(QRunnable):
+    def __init__(self, path: str, store: Callable[[str, QImage], None], size: int) -> None:
+        super().__init__()
+        self._path, self._store, self._size = path, store, size
+
+    def run(self) -> None:
+        reader = QImageReader(self._path)
+        reader.setAutoTransform(True)
+        original = reader.size()
+        if original.isValid() and original.width() > 0 and original.height() > 0:
+            reader.setScaledSize(
+                original.scaled(self._size, self._size, Qt.AspectRatioMode.KeepAspectRatio)
+            )
+        self._store(self._path, reader.read())
+
+
+class Thumbnails(QObject):
+    """Small copies of images, read in the background and kept for reuse."""
+
+    loaded = Signal(str)
+
+    def __init__(self, size: int = THUMB) -> None:
+        super().__init__()
+        self._size = size
+        self._images: dict[str, QImage] = {}
+        self._pixmaps: dict[str, QPixmap] = {}
+        self._asked: set[str] = set()
+        self._lock = threading.Lock()
+        self._pool = QThreadPool()
+        self._pool.setMaxThreadCount(2)
+        self._signal = _Loaded()
+        self._signal.done.connect(self.loaded)
+
+    def get(self, path: Path) -> QPixmap | None:
+        """The thumbnail if it is ready. If not, it is read and ``loaded`` says when."""
+        key = str(path)
+        pixmap = self._pixmaps.get(key)
+        if pixmap is not None:
+            return pixmap
+        with self._lock:
+            image = self._images.pop(key, None)
+        if image is not None:
+            pixmap = QPixmap.fromImage(image)
+            self._pixmaps[key] = pixmap
+            return pixmap
+        if key not in self._asked:
+            self._asked.add(key)
+            self._pool.start(_LoadThumb(key, self._store, self._size))
+        return None
+
+    def forget(self, path: Path) -> None:
+        """Read an image again next time, because it changed."""
+        key = str(path)
+        self._pixmaps.pop(key, None)
+        self._asked.discard(key)
+        with self._lock:
+            self._images.pop(key, None)
+
+    def clear(self) -> None:
+        """Forget every image."""
+        self._pool.clear()
+        self._pixmaps.clear()
+        self._asked.clear()
+        with self._lock:
+            self._images.clear()
+
+    def _store(self, key: str, image: QImage) -> None:
+        with self._lock:
+            self._images[key] = image
+        self._signal.done.emit(key)
+
+
+# --- Model
+
+
+class SongModel(QAbstractTableModel):
+    """Every song found, one row each.
+
+    Edits made in a cell are not applied here: ``edit_requested`` asks the
+    window, so that they can be undone.
+    """
+
+    edit_requested = Signal(object, str, object)
+
+    def __init__(self, thumbnails: Thumbnails | None = None, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.records: list[SongRecord] = []
+        self._rows: dict[int, int] = {}
+        self._by_art: dict[str, list[SongRecord]] = {}
+        self.thumbnails = thumbnails
+        self._bold = QFont()
+        self._bold.setBold(True)
+        if thumbnails is not None:
+            thumbnails.loaded.connect(self._thumbnail_loaded)
+
+    def rowCount(self, parent: Index = QModelIndex()) -> int:  # noqa: B008
+        return 0 if parent.isValid() else len(self.records)
+
+    def columnCount(self, parent: Index = QModelIndex()) -> int:  # noqa: B008
+        return 0 if parent.isValid() else len(COLUMNS)
+
+    def headerData(
+        self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole
+    ) -> Any:
+        if orientation != Qt.Orientation.Horizontal:
+            return None
+        column = COLUMNS[section]
+        if role == Qt.ItemDataRole.DisplayRole:
+            return column.title
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return (
+                "Album art"
+                if column.id == "art"
+                else (f"song.ini: {column.key}" if column.key else column.title)
+            )
+        return None
+
+    def data(self, index: Index, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if not index.isValid():
+            return None
+        record = self.records[index.row()]
+        column = COLUMNS[index.column()]
+        if role == Qt.ItemDataRole.DisplayRole:
+            return column.show(record)
+        if role == Qt.ItemDataRole.EditRole:
+            return (record.value(column.key) or "") if column.key else column.show(record)
+        if role == SORT_ROLE:
+            return column.sort(record)
+        if role == RECORD_ROLE:
+            return record
+        if role == Qt.ItemDataRole.DecorationRole and column.id == "art":
+            art = record.album_art
+            if art is not None and self.thumbnails is not None:
+                return self.thumbnails.get(art)
+            return None
+        if role == Qt.ItemDataRole.TextAlignmentRole and column.numeric:
+            return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if role == Qt.ItemDataRole.BackgroundRole and column.key and record.is_staged(column.key):
+            return QBrush(STAGED_COLOUR)
+        if (
+            role == Qt.ItemDataRole.ForegroundRole
+            and column.id == "name"
+            and (record.save_error or record.scan_error or record.ini_problem)
+        ):
+            return QBrush(ERROR_COLOUR)
+        if role == Qt.ItemDataRole.FontRole and column.id == "name" and record.dirty:
+            return self._bold
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return self._tooltip(record, column)
+        return None
+
+    def _tooltip(self, record: SongRecord, column: Column) -> str | None:
+        lines = []
+        if column.key and record.is_staged(column.key):
+            old = record.disk.get(column.key)
+            lines.append(f"Unsaved. Saved value: {'(none)' if old is None else repr(old)}")
+        if column.id in ("name", "art", "folder"):
+            lines += [
+                problem
+                for problem in (record.save_error, record.scan_error, record.ini_problem)
+                if problem
+            ]
+            if column.id == "folder":
+                lines.append(str(record.folder))
+        if column.key and not record.has_ini and column.key in record.disk:
+            lines.append("From the chart. A song.ini will be created when you save an edit.")
+        return "\n".join(lines) or None
+
+    def flags(self, index: Index) -> Qt.ItemFlag:
+        flags = super().flags(index)
+        if index.isValid():
+            column = COLUMNS[index.column()]
+            record = self.records[index.row()]
+            if column.key and record.editable and can_write(column.key):
+                flags |= Qt.ItemFlag.ItemIsEditable
+        return flags
+
+    def setData(self, index: Index, value: Any, role: int = Qt.ItemDataRole.EditRole) -> bool:
+        column = COLUMNS[index.column()]
+        if role != Qt.ItemDataRole.EditRole or not column.key:
+            return False
+        record = self.records[index.row()]
+        text = str(value).strip()
+        if text != (record.value(column.key) or ""):
+            self.edit_requested.emit(record, column.key, text)
+        return True
+
+    # --- Changing the rows
+
+    def clear(self) -> None:
+        """Remove every song."""
+        self.beginResetModel()
+        self.records, self._rows, self._by_art = [], {}, {}
+        self.endResetModel()
+
+    def add(self, records: Sequence[SongRecord]) -> None:
+        """Add songs at the end."""
+        if not records:
+            return
+        start = len(self.records)
+        self.beginInsertRows(QModelIndex(), start, start + len(records) - 1)
+        for record in records:
+            self._rows[id(record)] = len(self.records)
+            self.records.append(record)
+            self._remember_art(record)
+        self.endInsertRows()
+
+    def refresh(self, records: Iterable[SongRecord]) -> None:
+        """Show changes to these songs."""
+        rows = sorted(self._rows[id(r)] for r in records if id(r) in self._rows)
+        last = len(COLUMNS) - 1
+        for row in rows:
+            record = self.records[row]
+            self._remember_art(record)
+            self.dataChanged.emit(self.index(row, 0), self.index(row, last))
+
+    def row_of(self, record: SongRecord) -> int | None:
+        """The row of a song, or ``None``."""
+        return self._rows.get(id(record))
+
+    def _remember_art(self, record: SongRecord) -> None:
+        art = record.album_art
+        if art is not None:
+            songs = self._by_art.setdefault(str(art), [])
+            if record not in songs:
+                songs.append(record)
+
+    def _thumbnail_loaded(self, path: str) -> None:
+        for record in self._by_art.get(path, []):
+            row = self._rows.get(id(record))
+            if row is not None:
+                index = self.index(row, 0)
+                self.dataChanged.emit(index, index, [Qt.ItemDataRole.DecorationRole])
+
+
+# --- Sorting and searching
+
+
+class SongProxy(QSortFilterProxyModel):
+    """Sorts by typed values with blanks last, and filters by a search."""
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.setSortRole(SORT_ROLE)
+        # Rows must not move while values are being edited.
+        self.setDynamicSortFilter(False)
+        self._words: list[str] = []
+
+    def set_search(self, text: str) -> None:
+        """Show only songs that have every word somewhere in their details."""
+        self.beginFilterChange()
+        self._words = text.casefold().split()
+        self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+
+    def resort(self) -> None:
+        """Sort again by the current column, after values changed."""
+        if self.sortColumn() >= 0:
+            self.sort(self.sortColumn(), self.sortOrder())
+
+    def filterAcceptsRow(self, source_row: int, source_parent: Index) -> bool:
+        if not self._words:
+            return True
+        model = self.sourceModel()
+        assert isinstance(model, SongModel)
+        record = model.records[source_row]
+        found = " ".join(
+            [
+                record.name,
+                record.artist,
+                record.charter,
+                record.folder.name,
+                record.format,
+                *(
+                    strip_tags(record.value(key) or "")
+                    for key in ("album", "genre", "year", "icon", "playlist")
+                ),
+                *(record.stats.instruments if record.stats else ()),
+            ]
+        ).casefold()
+        return all(word in found for word in self._words)
+
+    def lessThan(self, left: Index, right: Index) -> bool:
+        a: SortKey = left.data(SORT_ROLE)
+        b: SortKey = right.data(SORT_ROLE)
+        if a is None or b is None:
+            if a is None and b is None:
+                return False
+            # Blanks go last in both directions. Qt swaps the sides for descending.
+            ascending = self.sortOrder() == Qt.SortOrder.AscendingOrder
+            return (b is None) if ascending else (a is None)
+        return a < b
