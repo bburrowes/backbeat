@@ -28,7 +28,7 @@ from chartography.analysis.lyrics import lines, words
 from chartography.analysis.scoring import base_score, solo_bonuses, star_cutoffs
 from chartography.analysis.starpower import average_multiplier, drum_fills, optimize
 from chartography.analysis.stats import nps_curve, summarize, tempo_stats, vocal_stats
-from chartography.edit import FileEdit, mark_explicit, plan_fixes
+from chartography.edit import FIX, IGNORE, FileEdit, mark_explicit, plan_fixes
 from chartography.errors import Diagnostic
 from chartography.io import read_ini
 from chartography.model import (
@@ -45,6 +45,7 @@ from chartography.viz import render_path
 
 from backbeat.audio import length, song_audio
 from backbeat.backups import Action, Entry, digest
+from backbeat.rules import SONG_LENGTH, Found
 from backbeat.songs import SongStats, TrackSummary
 
 INSTRUMENT_NAMES: Final = {
@@ -202,18 +203,18 @@ class Analysis:
 
     stats: SongStats | None  # None if the notes could not be read.
     error: str | None  # Why not.
-    found: tuple[tuple[str, str], ...]  # Each mistake's severity and code, as reported.
+    found: tuple[Found, ...]  # Each mistake's severity, code, source and tick, as reported.
     audio_seconds: float | None = None  # How long the longest audio file lasts.
 
     @property
     def errors(self) -> int:
         """Mistakes that chartography's checks call errors."""
-        return sum(severity == "Error" for severity, _ in self.found)
+        return sum(found[0] == "Error" for found in self.found)
 
     @property
     def warnings(self) -> int:
         """Mistakes they call warnings."""
-        return sum(severity == "Warning" for severity, _ in self.found)
+        return sum(found[0] == "Warning" for found in self.found)
 
 
 def analyse(chart: Path) -> Analysis:
@@ -224,7 +225,10 @@ def analyse(chart: Path) -> Analysis:
     each one counts without checking again.
     """
     problems = validate_folder(chart.parent)
-    found = tuple((problem.severity.name.title(), problem.code) for problem in problems)
+    found = tuple(
+        (problem.severity.name.title(), problem.code, problem.source or "", problem.tick)
+        for problem in problems
+    )
     # From the files' headers, for comparing with song_length.
     seconds = length(song_audio(chart.parent)) or None
     try:
@@ -1006,13 +1010,31 @@ class FixJob:
 
     def __call__(self, item: tuple[Path, tuple[Problem, ...]]) -> FixResult:
         folder, problems = item
-        by_diagnostic = {problem.diagnostic(): problem for problem in problems}
-        plan = plan_fixes(folder, list(by_diagnostic), dict(self.choices))
+        choices = dict(self.choices)
+        # Backbeat's own: song_length, from the audio, set with chartography's fixes so
+        # that song.ini is changed once.
+        ini: dict[str, str] = {}
+        fixed: list[tuple[Problem, str]] = []
+        skipped: list[tuple[Problem, str]] = []
+        lengths = [problem for problem in problems if problem.code == SONG_LENGTH]
+        if lengths:
+            seconds = length(song_audio(folder))
+            if choices.get(SONG_LENGTH, FIX) == IGNORE:
+                skipped += [(p, "Ignored, as chosen in the settings") for p in lengths]
+            elif not seconds:
+                skipped += [(p, "The audio cannot be read") for p in lengths]
+            else:
+                milliseconds = round(seconds * 1000)
+                ini["song_length"] = str(milliseconds)
+                what = f"Set song_length to {milliseconds:,} ms, how long the audio lasts"
+                fixed += [(p, what) for p in lengths]
+        by_diagnostic = {p.diagnostic(): p for p in problems if p.code != SONG_LENGTH}
+        plan = plan_fixes(folder, list(by_diagnostic), choices, ini=ini)
         changes, errors = _save_all(plan.edits, self.backup)
         return FixResult(
             changes,
-            tuple((by_diagnostic[d], what) for d, what in plan.fixed),
-            tuple((by_diagnostic[d], why) for d, why in plan.skipped),
+            (*fixed, *((by_diagnostic[d], what) for d, what in plan.fixed)),
+            (*skipped, *((by_diagnostic[d], why) for d, why in plan.skipped)),
             errors,
         )
 

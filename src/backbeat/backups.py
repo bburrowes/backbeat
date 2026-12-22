@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -117,11 +118,29 @@ class Step:
     note: str
 
 
+def _exactly(path: Path) -> bytes | None:
+    """A file's contents, if a file has exactly this name.
+
+    Where case is ignored, ``Song.ogg`` would otherwise read ``song.ogg``, which a
+    fix may have renamed it to.
+    """
+    try:
+        if path.name not in os.listdir(path.parent):
+            return None
+        return path.read_bytes() if path.is_file() else None
+    except OSError:
+        return None
+
+
 def plan_revert(run: Run) -> list[Step]:
-    """Work out how to put each file of a save back as it was."""
+    """Work out how to put each file of a save back as it was.
+
+    Files the save made are removed before files it removed are put back, so a
+    file renamed only in case, such as ``Song.ogg`` to ``song.ogg``, comes back.
+    """
     steps = []
     for entry in run.entries:
-        current = entry.path.read_bytes() if entry.path.is_file() else None
+        current = _exactly(entry.path)
         original_copy = backup_path(run.folder, entry.path)
         original = original_copy.read_bytes() if original_copy.is_file() else None
         if digest(current) != entry.after:
@@ -139,7 +158,8 @@ def plan_revert(run: Run) -> list[Step]:
             steps.append(
                 Step(entry, FileEdit(entry.path, current, original), "Restore the original")
             )
-    return steps
+    # Removals first: stable, so the order is otherwise kept.
+    return sorted(steps, key=lambda step: not (step.edit is not None and step.edit.removes))
 
 
 def revert(steps: Sequence[Step], backup: Path, title: str) -> list[tuple[Step, str | None]]:

@@ -600,9 +600,21 @@ def test_analysis_fills_in_notes(qtbot: Any, window: MainWindow, pack: Path) -> 
     tracks = window.inspector.tracks
     assert tracks.headerItem().text(TRACK_COLUMNS.index("Avg NPS")) == "Avg NPS"
     assert tracks.topLevelItem(0).text(TRACK_COLUMNS.index("Avg NPS")) == "2.7"
+    # Notes and peak NPS are per instrument, on Expert, and hidden until chosen.
+    assert "notes" not in COLUMN_IDS and "nps" not in COLUMN_IDS
+    for column in ("notes_guitar", "nps_guitar", "notes_drums", "nps_ghl_bass"):
+        assert window.table.isColumnHidden(COLUMN_IDS[column])
     row = window.proxy.mapFromSource(window.model.index(window.model.row_of(bravo) or 0, 0)).row()
-    assert window.proxy.index(row, COLUMN_IDS["notes"]).data() == "4"
-    window.table.sortByColumn(COLUMN_IDS["notes"], Qt.SortOrder.DescendingOrder)
+    assert window.proxy.index(row, COLUMN_IDS["notes_guitar"]).data() == "4"
+    assert window.proxy.index(row, COLUMN_IDS["nps_guitar"]).data() == "2"
+    assert window.proxy.index(row, COLUMN_IDS["notes_drums"]).data() == ""  # No drums.
+    assert (
+        window.model.headerData(
+            COLUMN_IDS["nps_guitar"], Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole
+        )
+        == "Guitar NPS"
+    )
+    window.table.sortByColumn(COLUMN_IDS["notes_guitar"], Qt.SortOrder.DescendingOrder)
     assert names(window)[-1] == "Echo"  # No notes, so blank.
 
 
@@ -1071,7 +1083,7 @@ def test_the_icon_and_its_credit(window: MainWindow) -> None:
     assert not window.windowIcon().isNull()
     box = window.about_box()
     assert "Magnific" in box.informativeText()
-    assert "Created by Bryan \"python\" Burrowes." in box.informativeText()
+    assert 'Created by Bryan "python" Burrowes.' in box.informativeText()
     assert not box.iconPixmap().isNull()
     help_menu = [a.menu() for a in window.menuBar().actions() if a.text() == "&Help"]
     assert help_menu and window.about_action in help_menu[0].actions()  # type: ignore[union-attr]
@@ -1093,7 +1105,9 @@ def test_multipliers_out_of_range_are_warnings(qtbot: Any, window: MainWindow, p
     for name, value in values.items():
         by_name(window, name).multipliers[("Guitar", "Expert")] = value
     by_name(window, "Foxtrot").multipliers[("Guitar", "Hard")] = 2.0  # Not Expert: ignored.
-    by_name(window, "Echo").found = (("Error", "no-audio"),)  # An error from the check wins.
+    by_name(window, "Echo").found = (
+        ("Error", "no-audio", "", None),
+    )  # An error from the check wins.
     window._recount(window.model.records)
     window.model.refresh(window.model.records)
     assert [icon(n) for n in ("Alpha", "Bravo")] == [WARNING_ICON, WARNING_ICON]
@@ -1117,8 +1131,8 @@ def test_checks_that_are_not_bridges_can_be_tuned_in_settings(
 ) -> None:
     open_pack(qtbot, window, pack)
     alpha, bravo, charlie = (by_name(window, n) for n in ("Alpha", "Bravo", "Charlie"))
-    alpha.found = (("Warning", "unknown-note"), ("Error", "no-audio"))
-    bravo.found = (("Info", "background-size"),)
+    alpha.found = (("Warning", "unknown-note", "", 9), ("Error", "no-audio", "", None))
+    bravo.found = (("Info", "background-size", "background.jpg", None),)
     charlie.found = ()
     charlie.multipliers[("Guitar", "Expert")] = 4.5
     window._recount([alpha, bravo, charlie])
@@ -1356,7 +1370,7 @@ def test_song_length_must_match_the_audio(
     found = [row for row in dialog.rows if row.code == SONG_LENGTH]
     assert [row.severity for row in found] == ["Error"]
     assert "0:10.000 (10,000 ms), but the audio lasts 0:03.000" in found[0].message
-    assert fix_label(SONG_LENGTH, window.fix_choices()) == "No"
+    assert fix_label(SONG_LENGTH, window.fix_choices()) == "Yes"
 
     # Correcting song_length, even unsaved, clears it at once.
     select(window, "Bravo")

@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 
 from backbeat.completion import FieldCompleter, field_keys
 from backbeat.fields import can_write, has_tags, label, rich_html, strip_tags
-from backbeat.songs import SongRecord
+from backbeat.songs import SongRecord, TrackSummary
 
 SORT_ROLE: Final = Qt.ItemDataRole.UserRole + 1
 RECORD_ROLE: Final = Qt.ItemDataRole.UserRole + 2
@@ -207,14 +207,69 @@ def _stat(
     return Column(id, title, show, sort, None, width, visible)
 
 
+INSTRUMENT_COLUMNS: Final = (
+    ("Guitar", "Guitar"),
+    ("Bass", "Bass"),
+    ("Drums", "Drums"),
+    ("Keys", "Keys"),
+    ("Rhythm", "Rhythm"),
+    ("Co-op guitar", "Co-op"),
+    ("GHL guitar", "GHL Guitar"),
+    ("GHL bass", "GHL Bass"),
+)
+"""Instruments with a column each, by their name in ``SongStats`` and for headers."""
+
+
+def _column_id(prefix: str, instrument: str) -> str:
+    return prefix + instrument.lower().replace(" ", "_").replace("-", "_")
+
+
+def _expert_track(record: SongRecord, instrument: str) -> TrackSummary | None:
+    if record.stats is None:
+        return None
+    return next(
+        (
+            track
+            for track in record.stats.tracks
+            if track.instrument == instrument and track.difficulty == "Expert"
+        ),
+        None,
+    )
+
+
+def _track_stats(instrument: str, title: str) -> tuple[Column, Column]:
+    """Notes and peak notes per second on an instrument's Expert track. Hidden at first."""
+
+    def notes(record: SongRecord) -> float | None:
+        track = _expert_track(record, instrument)
+        return None if track is None else track.notes
+
+    def nps(record: SongRecord) -> float | None:
+        track = _expert_track(record, instrument)
+        return None if track is None else track.peak_nps
+
+    return (
+        _stat(
+            _column_id("notes_", instrument),
+            f"{title} notes",
+            notes,
+            lambda n: f"{n:,.0f}",
+            90,
+            False,
+        ),
+        _stat(_column_id("nps_", instrument), f"{title} NPS", nps, lambda n: f"{n:g}", 84, False),
+    )
+
+
 def _multiplier(instrument: str, title: str, visible: bool = True) -> Column:
     """The average star power multiplier on Expert, worked out in the background."""
 
     def get(record: SongRecord) -> float | None:
         return record.multipliers.get((instrument, "Expert"))
 
-    id = _MULTIPLIER_PREFIX + instrument.lower().replace(" ", "_").replace("-", "_")
-    return _stat(id, title, get, lambda n: f"{n:.3f}x", 84, visible)
+    return _stat(
+        _column_id(_MULTIPLIER_PREFIX, instrument), title, get, lambda n: f"{n:.3f}x", 84, visible
+    )
 
 
 _MULTIPLIER_PREFIX: Final = "sp_"
@@ -283,8 +338,12 @@ COLUMNS: Final[tuple[Column, ...]] = (
     _rating("diff_guitarghl", "GHL Guitar", visible=False, icons="6-Fret Guitar"),
     _rating("diff_bassghl", "GHL Bass", visible=False, icons="6-Fret Bass"),
     _rating("diff_vocals", "Vocals", visible=False),  # No icons for vocals.
-    _stat("notes", "Notes", lambda r: r.stats.notes if r.stats else None, lambda n: f"{n:,.0f}"),
-    _stat("nps", "Peak NPS", lambda r: r.stats.peak_nps if r.stats else None, lambda n: f"{n:g}"),
+    # Expert's notes and peak notes per second, a pair for each instrument.
+    *(
+        column
+        for instrument, title in INSTRUMENT_COLUMNS
+        for column in _track_stats(instrument, title)
+    ),
     _multiplier("Guitar", "Guitar SP"),
     _multiplier("Bass", "Bass SP"),
     _multiplier("Drums", "Drums SP"),
@@ -312,6 +371,8 @@ def column_name(column: Column) -> str:
 COLUMN_IDS: Final = {column.id: number for number, column in enumerate(COLUMNS)}
 MULTIPLIER_COLUMNS: Final = frozenset(c.id for c in COLUMNS if c.id.startswith(_MULTIPLIER_PREFIX))
 """Columns of average star power multipliers, filled in by the background work."""
+TRACK_STAT_COLUMNS: Final = frozenset(c.id for c in COLUMNS if c.id.startswith(("notes_", "nps_")))
+"""Columns of each instrument's notes and density, filled in once the notes are read."""
 
 
 # --- Thumbnails

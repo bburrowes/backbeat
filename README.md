@@ -16,7 +16,9 @@ separate build step.
 ## Use
 
 - **Open a folder** with Ctrl+O, or drag it onto the window. Every song below it is
-  listed. Instruments, note counts and peak NPS fill in while the notes are read.
+  listed. Instruments fill in while the notes are read, as do each instrument's Expert
+  note count and peak NPS, in columns such as Guitar notes and Drums NPS. Those are
+  hidden at first: right-click a header to show them.
 - **Star power**: every song's average SP multiplier, for every instrument and
   difficulty, is worked out in the background after a scan. Selected songs go first.
   Expert's appear in the Guitar SP, Bass SP and Drums SP columns; others are in the
@@ -29,6 +31,14 @@ separate build step.
 - **Song length**: a `song_length` more than a second away from how long the longest
   audio file lasts is an error. The allowed difference and the severity are under
   Edit ▸ Settings ▸ Checks. Editing `song_length` clears it at once, before saving.
+  Fix problems sets it to exactly how long the audio lasts. It also renames audio that
+  is not named after a part: `Song.OGG` to `song.ogg`, or to `song` if it is a song's
+  only audio.
+- **Ignoring issues**: in Check for mistakes, right-click an issue and choose Ignore this
+  issue, for one that will stay as it is. It stops counting for that song only, so a
+  song whose issues are all ignored shows no ❌ or ⚠️. Ignored issues stay listed,
+  greyed out, and right-clicking one gives Stop ignoring. They are kept in
+  `%LOCALAPPDATA%\Backbeat\ignored.json`.
 - **Checks that are not Bridge's**, chartography's own (such as backgrounds of the wrong
   size, or unknown notes found while reading), can each be made an error, a warning or
   info, or turned off, on the same tab. Bridge's own checks always keep Bridge's

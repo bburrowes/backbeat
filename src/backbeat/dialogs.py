@@ -7,9 +7,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal
 
-from chartography.edit import CHOICES, SAFE, can_fix, default_choice, options
+from chartography.edit import CHOICES, SAFE
 from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QImageReader, QPixmap, QWheelEvent
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QImageReader,
+    QKeySequence,
+    QPixmap,
+    QShortcut,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -37,8 +45,19 @@ from PySide6.QtWidgets import (
 
 from backbeat.backups import Run
 from backbeat.fields import can_write
+from backbeat.ignores import IssueKey
 from backbeat.jobs import PathDrawing, timestamp
-from backbeat.rules import DEFAULT, OFF, OWN_CHECKS, Rules
+from backbeat.rules import (
+    DEFAULT,
+    OFF,
+    OWN_CHECKS,
+    OWN_FIXES,
+    SONG_LENGTH,
+    Rules,
+    default_fix,
+    fix_options,
+    fixable,
+)
 
 RELEASED_WARNING: Final = (
     "Only edit charts you are preparing for release. Clone Hero and YARG treat an edited copy "
@@ -136,10 +155,20 @@ class ReviewItem:
     error: str | None = None
     files: int = 0
     created: int = 0
+    # Changes that can be left out before going ahead: the text, and a key to know it by.
+    choices: list[tuple[str, object]] = field(default_factory=list)
+    # Lines shown under a heading of their own, below the choices, such as the files.
+    groups: list[tuple[str, list[str]]] = field(default_factory=list)
 
 
 class ReviewDialog(QDialog):
-    """Lists every change before anything is written."""
+    """Lists every change before anything is written.
+
+    An item's ``choices`` are ticked, and can be unticked to leave them out, one
+    at a time or a whole song at once. ``kept`` gives the keys still ticked.
+    """
+
+    _KEY = Qt.ItemDataRole.UserRole + 1
 
     def __init__(
         self,
@@ -169,22 +198,59 @@ class ReviewDialog(QDialog):
         heading.setWordWrap(True)
         layout.addWidget(heading)
 
+        self._choosing = any(item.choices for item in items)
+        if self._choosing:
+            tip = QLabel(
+                "Untick anything to leave it out. What changes in each file is worked out "
+                "again for what is left ticked."
+            )
+            tip.setWordWrap(True)
+            layout.addWidget(tip)
+            self.heading = heading
+
         tree = QTreeWidget()
         tree.setHeaderHidden(True)
         tree.setUniformRowHeights(True)
+        checkable = Qt.ItemFlag.ItemIsUserCheckable
         for item in [*bad, *good]:
             top = QTreeWidgetItem([item.title])
             if item.error is not None:
                 top.setForeground(0, QBrush(ERROR_COLOUR))
                 top.addChild(QTreeWidgetItem([item.error]))
                 top.setExpanded(True)
+            if item.choices:
+                # Ticking the song ticks all of its changes; a few ticked shows as part.
+                # Kept in step by _changed: Qt's own tri-state needs every row to have
+                # a box, and the files and headings do not.
+                top.setFlags(top.flags() | checkable)
+                for text, key in item.choices:
+                    child = QTreeWidgetItem([text])
+                    child.setFlags(child.flags() | checkable)
+                    child.setCheckState(0, Qt.CheckState.Checked)
+                    child.setData(0, self._KEY, key)
+                    top.addChild(child)
+                # A box is only drawn once there is a state to show.
+                top.setCheckState(0, Qt.CheckState.Checked)
             for line in item.lines:
                 top.addChild(QTreeWidgetItem([line]))
+            for heading_text, lines in item.groups:
+                if not lines:
+                    continue
+                group = QTreeWidgetItem([heading_text])
+                group.setForeground(0, self.palette().placeholderText())
+                # Not a change of its own, so it cannot be ticked, or tick the song.
+                group.setFlags(group.flags() & ~checkable)
+                for line in lines:
+                    group.addChild(QTreeWidgetItem([line]))
+                top.addChild(group)
             tree.addTopLevelItem(top)
         if len(items) <= 50:
             tree.expandAll()
         self.tree = tree
         layout.addWidget(tree, 1)
+        self._total = len(self.kept())
+        self._syncing = False
+        tree.itemChanged.connect(self._changed)
 
         if note:
             warning = QLabel(note)
@@ -198,6 +264,65 @@ class ReviewDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self._summary = summary
+
+    def kept(self) -> list[object]:
+        """The keys of the choices still ticked, in order."""
+        found = []
+        for number in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(number)
+            assert top is not None
+            for index in range(top.childCount()):
+                child = top.child(index)
+                if child is None:
+                    continue
+                key = child.data(0, self._KEY)
+                if key is not None and child.checkState(0) == Qt.CheckState.Checked:
+                    found.append(key)
+        return found
+
+    @property
+    def everything_kept(self) -> bool:
+        """Whether nothing was unticked."""
+        return len(self.kept()) == self._total
+
+    def _changed(self, item: QTreeWidgetItem, _column: int) -> None:
+        """Keep a song's box and its changes' boxes in step."""
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            parent = item.parent()
+            if parent is None:  # A song: tick or untick all of its changes.
+                state = item.checkState(0)
+                if state != Qt.CheckState.PartiallyChecked:
+                    for child in self._choice_items(item):
+                        child.setCheckState(0, state)
+            elif item.data(0, self._KEY) is not None:  # A change: show it on its song.
+                states = {child.checkState(0) for child in self._choice_items(parent)}
+                parent.setCheckState(
+                    0, states.pop() if len(states) == 1 else Qt.CheckState.PartiallyChecked
+                )
+        finally:
+            self._syncing = False
+        self._ticked()
+
+    def _choice_items(self, song: QTreeWidgetItem) -> list[QTreeWidgetItem]:
+        children = (song.child(n) for n in range(song.childCount()))
+        return [c for c in children if c is not None and c.data(0, self._KEY) is not None]
+
+    def _ticked(self) -> None:
+        if not self._choosing:
+            return
+        kept = len(self.kept())
+        self.accept_button.setEnabled(kept > 0)
+        if kept == self._total:
+            self.heading.setText(self._summary)
+        else:
+            self.heading.setText(
+                f"{kept:,} of {self._total:,} ticked. The files to change are worked out "
+                "again when you go ahead."
+            )
 
 
 # --- Options
@@ -411,7 +536,7 @@ class SettingsDialog(QDialog):
         form.addRow(intro)
         self.boxes: dict[str, QComboBox] = {}
         groups = (
-            ("One obvious fix", SAFE, "Fixed unless you choose otherwise."),
+            ("One obvious fix", {**SAFE, **OWN_FIXES}, "Fixed unless you choose otherwise."),
             ("More than one fix", CHOICES, "Left alone until you choose a fix."),
         )
         for heading, codes, note in groups:
@@ -420,9 +545,9 @@ class SettingsDialog(QDialog):
             form.addRow(title)
             for code in sorted(codes, key=lambda c: FIX_NAMES.get(c, c)):
                 box = NoWheelComboBox()
-                for option, text in options(code).items():
+                for option, text in fix_options(code).items():
                     box.addItem(text, option)
-                box.setCurrentIndex(max(box.findData(choices.get(code, default_choice(code))), 0))
+                box.setCurrentIndex(max(box.findData(choices.get(code, default_fix(code))), 0))
                 box.setToolTip(code)
                 label = QLabel(FIX_NAMES.get(code, code))
                 label.setToolTip(code)
@@ -581,6 +706,8 @@ class RevertDialog(QDialog):
 
 
 FIX_NAMES: Final = {
+    SONG_LENGTH: "song_length that does not match the audio",
+    "invalid-audio": "Audio without the name of a part",
     "empty-star-power": "Star power phrase with no notes",
     "empty-solo-section": "Solo with no notes",
     "empty-flex-lane": "Roll, tremolo or trill lane with no notes",
@@ -776,6 +903,13 @@ class ProblemRow:
     time: str = ""  # Where in the song, such as 1:05.250, for problems in the chart.
     section: str = ""
     problem: object = None  # The jobs.Problem, to fix it.
+    ignored: bool = False  # The person chose to ignore it in this song.
+
+    @property
+    def key(self) -> IssueKey:
+        """What the issue is known by, to ignore it: its code, source and tick."""
+        tick = getattr(self.problem, "tick", None)
+        return (self.code, self.source, tick if isinstance(tick, int) else None)
 
 
 def fix_label(code: str, choices: Mapping[str, str]) -> str:
@@ -788,11 +922,11 @@ def fix_label(code: str, choices: Mapping[str, str]) -> str:
     >>> fix_label("broken-note", {}), fix_label("no-sections", {})
     ('Ignored in Settings', 'No')
     """
-    if code not in SAFE and code not in CHOICES:
+    if code not in SAFE and code not in CHOICES and code not in OWN_FIXES:
         return "No"
-    if not can_fix(code, choices):
+    if not fixable(code, choices):
         return "Ignored in Settings"
-    return "Yes" if code in SAFE else "Yes, as set in Settings"
+    return "Yes, as set in Settings" if code in CHOICES else "Yes"
 
 
 class ProblemsDialog(QDialog):
@@ -804,6 +938,7 @@ class ProblemsDialog(QDialog):
 
     song_chosen = Signal(object)
     fix_requested = Signal(list)  # The ProblemRows to fix.
+    ignore_requested = Signal(list, bool)  # ProblemRows, and whether to ignore or stop.
 
     _ORDER: Final = {"Error": 0, "Warning": 1, "Info": 2}
     _ROW: Final = Qt.ItemDataRole.UserRole + 1  # Which of self.rows an item is.
@@ -824,7 +959,14 @@ class ProblemsDialog(QDialog):
         self.level.addItem("Errors and warnings", 1)
         self.level.addItem("Errors only", 0)
         self.level.currentIndexChanged.connect(self._fill)
+        self.show_ignored = QCheckBox("Show ignored")
+        self.show_ignored.setChecked(True)
+        self.show_ignored.setToolTip(
+            "Issues you chose to ignore, greyed out. Right-click one to stop ignoring it"
+        )
+        self.show_ignored.toggled.connect(self._fill)
         top.addWidget(self.summary, 1)
+        top.addWidget(self.show_ignored)
         top.addWidget(self.level)
         layout.addLayout(top)
         self.tree = QTreeWidget()
@@ -849,6 +991,10 @@ class ProblemsDialog(QDialog):
         self.tree.customContextMenuRequested.connect(self._menu)
         self.tree.itemSelectionChanged.connect(self._show_fix_button)
         layout.addWidget(self.tree, 1)
+        # Ctrl+A selects every problem shown, wherever the focus is in this window.
+        select_all = QShortcut(QKeySequence(QKeySequence.StandardKey.SelectAll), self)
+        select_all.setContext(Qt.ShortcutContext.WindowShortcut)
+        select_all.activated.connect(self.select_all)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         self.fix_button = buttons.addButton("Fix selected…", QDialogButtonBox.ButtonRole.ActionRole)
         self.fix_button.setToolTip("Fix the selected problems that Backbeat can fix")
@@ -858,6 +1004,11 @@ class ProblemsDialog(QDialog):
         self._show_fix_button()
 
     # --- Fixing
+
+    def select_all(self) -> None:
+        """Select every problem shown, ready to fix, as Ctrl+A does."""
+        self.tree.setFocus()
+        self.tree.selectAll()
 
     def selected_rows(self) -> list[ProblemRow]:
         """The selected problems. A selected song counts as all of its problems shown."""
@@ -873,7 +1024,9 @@ class ProblemsDialog(QDialog):
     def fixable_rows(self) -> list[ProblemRow]:
         """The selected problems that would be fixed."""
         choices = self._choices()
-        return [row for row in self.selected_rows() if can_fix(row.code, choices)]
+        return [
+            row for row in self.selected_rows() if not row.ignored and fixable(row.code, choices)
+        ]
 
     def replace(self, song: object, rows: Sequence[ProblemRow]) -> None:
         """Show a song's problems again, after it was fixed."""
@@ -891,6 +1044,10 @@ class ProblemsDialog(QDialog):
             self.fix_requested.emit(rows)
 
     def _menu(self, point: QPoint) -> None:
+        self.selection_menu().exec(self.tree.viewport().mapToGlobal(point))
+
+    def selection_menu(self) -> QMenu:
+        """The right-click menu for the selected problems: fixing and ignoring them."""
         menu = QMenu(self)
         rows = self.fixable_rows()
         action = menu.addAction(
@@ -898,11 +1055,31 @@ class ProblemsDialog(QDialog):
         )
         action.setEnabled(bool(rows))
         action.triggered.connect(self._ask_to_fix)
-        if self.selected_rows() and not rows:
+        selected = self.selected_rows()
+        if selected and not rows:
             menu.addAction(
                 "None of these can be fixed, or they are ignored in Settings"
             ).setEnabled(False)
-        menu.exec(self.tree.viewport().mapToGlobal(point))
+        # Ignoring: for issues that will stay as they are, so they stop being counted.
+        shown = [row for row in selected if not row.ignored]
+        hidden = [row for row in selected if row.ignored]
+        if shown or hidden:
+            menu.addSeparator()
+        if shown:
+            text = "Ignore this issue" if len(shown) == 1 else f"Ignore {len(shown):,} issues"
+            ignore = menu.addAction(text)
+            ignore.setToolTip("Stop counting it for this song. It is kept between runs")
+            ignore.triggered.connect(lambda: self.ignore_requested.emit(shown, True))
+        if hidden:
+            text = (
+                "Stop ignoring this issue"
+                if len(hidden) == 1
+                else f"Stop ignoring {len(hidden):,} issues"
+            )
+            menu.addAction(text).triggered.connect(
+                lambda: self.ignore_requested.emit(hidden, False)
+            )
+        return menu
 
     def add(self, rows: Sequence[ProblemRow]) -> None:
         """Add problems as they are found."""
@@ -911,7 +1088,7 @@ class ProblemsDialog(QDialog):
 
     def finish(self, songs: int) -> None:
         """Say that checking is over."""
-        bad = len({id(row.song) for row in self.rows})
+        bad = len({id(row.song) for row in self.rows if not row.ignored})
         self.summary.setText(
             f"Checked {_plural(songs, 'song')}: {_plural(bad, 'song')} with problems."
         )
@@ -924,27 +1101,33 @@ class ProblemsDialog(QDialog):
         for number, row in enumerate(self.rows):
             if self._ORDER.get(row.severity, 2) > limit:
                 continue
+            if row.ignored and not self.show_ignored.isChecked():
+                continue
             top = songs.get(id(row.song))
             if top is None:
                 top = QTreeWidgetItem([row.title])
                 top.setData(0, Qt.ItemDataRole.UserRole, row.song)
                 songs[id(row.song)] = top
                 self.tree.addTopLevelItem(top)
-            fix = fix_label(row.code, choices)
-            child = QTreeWidgetItem(
-                [row.message, row.time, row.severity, row.code, row.source, fix]
-            )
+            fix = "" if row.ignored else fix_label(row.code, choices)
+            severity = "Ignored" if row.ignored else row.severity
+            child = QTreeWidgetItem([row.message, row.time, severity, row.code, row.source, fix])
             child.setData(0, Qt.ItemDataRole.UserRole, row.song)
             child.setData(0, self._ROW, number)
-            option = choices.get(row.code, default_choice(row.code))
+            option = choices.get(row.code, default_fix(row.code))
             child.setToolTip(
-                5, options(row.code).get(option, "Backbeat cannot fix this; it needs a person")
+                5, fix_options(row.code).get(option, "Backbeat cannot fix this; it needs a person")
             )
             child.setToolTip(0, row.message)  # The whole message, however narrow the column.
             child.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             if row.section:
                 child.setToolTip(1, f"In {row.section}")
-            if row.severity == "Error":
+            if row.ignored:  # Greyed out, and not counted.
+                grey = self.palette().placeholderText()
+                for column in range(6):
+                    child.setForeground(column, grey)
+                child.setToolTip(2, f"A {row.severity.lower()} you chose to ignore in this song")
+            elif row.severity == "Error":
                 child.setForeground(2, QBrush(ERROR_COLOUR))
             elif row.severity == "Warning":
                 child.setForeground(2, QBrush(WARNING_COLOUR))

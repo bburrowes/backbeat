@@ -184,9 +184,10 @@ class SongRecord:
     images: tuple[str, ...] = ()
     stats: SongStats | None = None
     analysis_error: str | None = None
-    # Each mistake chartography's checks found, as its severity and code, or None until
-    # the song is checked. Severities are as reported: Settings can change them.
-    found: tuple[tuple[str, str], ...] | None = None
+    # Each mistake chartography's checks found, as its severity, code, source and tick,
+    # or None until the song is checked. Severities are as reported: Settings can
+    # change them.
+    found: tuple[tuple[str, str, str, int | None], ...] | None = None
     # Errors and warnings, with Settings applied and multipliers out of range counted
     # too. None while nothing is known: see rules.Rules.count.
     errors: int | None = None

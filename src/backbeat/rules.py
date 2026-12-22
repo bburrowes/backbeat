@@ -8,9 +8,13 @@ and Backbeat's own, so they are the person's to tune or turn off.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Final
+
+from chartography.edit import FIX, IGNORE, can_fix, default_choice, options
+
+from backbeat.ignores import IssueKey
 
 DEFAULT: Final = "default"  # As chartography reports it.
 OFF: Final = "off"  # Not shown or counted at all.
@@ -37,8 +41,45 @@ BRIDGE_CODES: Final = frozenset(
 LOW_MULTIPLIER: Final = "sp-multiplier-low"
 HIGH_MULTIPLIER: Final = "sp-multiplier-high"
 SONG_LENGTH: Final = "song-length-mismatch"
+LENGTH_SOURCE: Final = "song.ini"  # Where a song_length mismatch is said to be.
+
+Found = tuple[str, str, str, int | None]
+"""A problem from the check: its severity, code, source and tick."""
 BACKBEAT_CODES: Final = frozenset({LOW_MULTIPLIER, HIGH_MULTIPLIER, SONG_LENGTH})
-"""Checks Backbeat makes itself. None can be fixed by Backbeat."""
+"""Checks Backbeat makes itself. Only ``OWN_FIXES`` can be fixed."""
+
+
+OWN_FIXES: Final = {SONG_LENGTH: "Set song_length to exactly how long the audio lasts"}
+"""Mistakes of Backbeat's own with one obvious fix, which Backbeat makes itself."""
+
+
+def fix_options(code: str) -> Mapping[str, str]:
+    """The ways a kind of mistake can be fixed, Backbeat's own included.
+
+    >>> list(fix_options(SONG_LENGTH)), list(fix_options("broken-note"))[:1]
+    (['fix', 'ignore'], ['ignore'])
+    """
+    if code in OWN_FIXES:
+        return {FIX: OWN_FIXES[code], IGNORE: "Make no changes"}
+    return options(code)
+
+
+def default_fix(code: str) -> str:
+    """How a kind of mistake is fixed when Settings say nothing."""
+    return FIX if code in OWN_FIXES else default_choice(code)
+
+
+def fixable(code: str, choices: Mapping[str, str]) -> bool:
+    """Whether a kind of mistake would be fixed, with the choices in Settings.
+
+    >>> fixable(SONG_LENGTH, {}), fixable(SONG_LENGTH, {SONG_LENGTH: IGNORE})
+    (True, False)
+    >>> fixable("invalid-audio", {}), fixable(LOW_MULTIPLIER, {})
+    (True, False)
+    """
+    if code in OWN_FIXES:
+        return choices.get(code, FIX) != IGNORE
+    return can_fix(code, choices)
 
 
 def _clock(seconds: float) -> str:
@@ -208,35 +249,49 @@ class Rules:
 
     def count(
         self,
-        found: Iterable[tuple[str, str]] | None,
+        found: Iterable[Found] | None,
         multipliers: Mapping[tuple[str, str], float | None],
         song_length: str | None = None,
         audio_seconds: float | None = None,
+        ignored: Collection[IssueKey] = frozenset(),
     ) -> tuple[int, int] | None:
         """Errors and warnings in a song, with the person's choices applied.
 
         Args:
-            found: Each problem's severity and code, from the check, or ``None``
-                if the song has not been checked yet.
+            found: Each problem from the check, as its severity, code, source
+                and tick, or ``None`` if the song has not been checked yet.
             multipliers: The song's average star power multipliers known so far.
             song_length: ``song_length`` as it will be saved.
             audio_seconds: How long its audio lasts, if known.
+            ignored: Issues the person chose to ignore in this song, which do
+                not count: see ``ignores``.
 
         Returns:
             The counts, or ``None`` if the song is not checked and neither its
             multipliers nor its length are flagged.
 
-        >>> Rules().count([("Warning", "unknown-note"), ("Info", "no-sections")], {})
+        >>> found = [("Warning", "unknown-note", "", 9), ("Info", "no-sections", "", None)]
+        >>> Rules().count(found, {})
         (0, 1)
+        >>> Rules().count(found, {}, ignored={("unknown-note", "", 9)})
+        (0, 0)
         >>> Rules().count(None, {("Drums", "Expert"): 6.0})
         (0, 1)
         >>> Rules().count(None, {}) is None
         True
         """
-        severities = [self.severity(code, severity) for severity, code in found or ()]
-        severities += [p.severity for p in self.multiplier_problems(multipliers)]
+        severities = [
+            self.severity(code, severity)
+            for severity, code, source, tick in found or ()
+            if (code, source, tick) not in ignored
+        ]
+        severities += [
+            p.severity
+            for p in self.multiplier_problems(multipliers)
+            if (p.code, p.instrument, None) not in ignored
+        ]
         length = self.length_problem(song_length, audio_seconds)
-        if length is not None:
+        if length is not None and (SONG_LENGTH, LENGTH_SOURCE, None) not in ignored:
             severities.append(length.severity)
         if found is None and not severities:
             return None

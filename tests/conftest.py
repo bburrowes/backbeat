@@ -137,6 +137,7 @@ def window(qtbot: Any, tmp_path: Path, answers: Answers) -> Iterator[MainWindow]
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
     settings.setValue("backup/folder", str(tmp_path / "backups"))
     settings.setValue("cache/multipliers", str(tmp_path / "multipliers.sqlite3"))
+    settings.setValue("ignores/file", str(tmp_path / "ignored.json"))
     win = MainWindow(settings)
     win.auto_analyse = False
 

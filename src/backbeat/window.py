@@ -9,6 +9,7 @@ import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -18,7 +19,6 @@ from chartography.edit import (
     CHOICES,
     SAFE,
     FileEdit,
-    default_choice,
     edit_ini,
     replace_image,
     resize_images,
@@ -94,9 +94,18 @@ from backbeat.dialogs import (
     files_summary,
 )
 from backbeat.fields import label
+from backbeat.ignores import IgnoreList
 from backbeat.inspector import Change, Inspector
 from backbeat.player import DEFAULT_VOLUME
-from backbeat.rules import DEFAULT, OWN_CHECKS, SONG_LENGTH, Rules
+from backbeat.rules import (
+    DEFAULT,
+    LENGTH_SOURCE,
+    OWN_CHECKS,
+    OWN_FIXES,
+    SONG_LENGTH,
+    Rules,
+    default_fix,
+)
 from backbeat.songs import SongRecord, fill, read_record
 from backbeat.stats_window import StatsDialog
 from backbeat.table import (
@@ -105,6 +114,7 @@ from backbeat.table import (
     MULTIPLIER_COLUMNS,
     RECORD_ROLE,
     THUMB,
+    TRACK_STAT_COLUMNS,
     RichTextDelegate,
     SongModel,
     SongProxy,
@@ -114,11 +124,12 @@ from backbeat.table import (
 from backbeat.theme import apply_theme
 from backbeat.workers import Worker
 
-ANALYSIS_COLUMNS = {"instruments", "notes", "nps", "length", "problems"}
+ANALYSIS_COLUMNS = {"instruments", "length", "problems", *TRACK_STAT_COLUMNS}
 FIXED_COLUMNS = ("problems", "art")  # Their width never changes.
 COLUMN_LAYOUT = "window/column_layout"  # Where the columns' layout is saved.
+FixItem = tuple[Path, tuple[jobs.Problem, ...]]  # A song folder and the problems to fix in it.
 APP_ICON = Path(__file__).parent / "icons" / "backbeat.png"
-CREATOR = "Bryan \"python\" Burrowes"
+CREATOR = 'Bryan "python" Burrowes'
 CREDITS = "Bass drum icon by Magnific."
 
 
@@ -173,6 +184,9 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(app_icon())
         self.settings = settings or QSettings("Backbeat", "Backbeat")
         self.rules = self.read_rules()  # How much checks that are not Bridge's count.
+        # Issues chosen to be ignored, song by song.
+        default_ignores = data_folder() / "ignored.json"
+        self.ignores = IgnoreList(Path(str(self.settings.value("ignores/file", default_ignores))))
         self.root: Path | None = None
         self.auto_analyse = True
         self._task: Worker | None = None
@@ -1250,7 +1264,7 @@ class MainWindow(QMainWindow):
                 record = by_chart[chart]
                 if isinstance(result, BaseException):  # The check itself failed.
                     record.analysis_error = f"Song could not be checked: {jobs.describe(result)}"
-                    record.found = (("Error", "not-checked"),)
+                    record.found = (("Error", "not-checked", "", None),)
                 else:
                     record.found = result.found
                     record.audio_seconds = result.audio_seconds
@@ -1534,6 +1548,7 @@ class MainWindow(QMainWindow):
             dialog.setWindowTitle(f"Mistakes in {records[0].title()}")
         dialog.song_chosen.connect(lambda record: self.select_records([record]))
         dialog.fix_requested.connect(self.fix_problems)
+        dialog.ignore_requested.connect(self.set_ignored)
         self._problems = dialog
         dialog.show()
 
@@ -1581,15 +1596,19 @@ class MainWindow(QMainWindow):
                     mismatch.severity,
                     SONG_LENGTH,
                     mismatch.message,
-                    "song.ini",
+                    LENGTH_SOURCE,
+                    # So it can be fixed, as the problems from the check are.
+                    problem=jobs.Problem(
+                        mismatch.severity, SONG_LENGTH, mismatch.message, LENGTH_SOURCE
+                    ),
                 )
             )
         if isinstance(result, BaseException):
             message = jobs.describe(result)
             failed = ProblemRow(record, record.title(), "Error", "not-checked", message, "")
-            return [failed, *multipliers]
+            return self._mark_ignored(record, [failed, *multipliers])
         # The same check as in the background, so its counts can be updated.
-        record.found = tuple((problem.severity, problem.code) for problem in result)
+        record.found = tuple((p.severity, p.code, p.source, p.tick) for p in result)
         self._recount([record])
         rows = []
         for problem in result:
@@ -1609,7 +1628,30 @@ class MainWindow(QMainWindow):
                     problem,
                 )
             )
-        return multipliers + rows
+        return self._mark_ignored(record, multipliers + rows)
+
+    def _mark_ignored(self, record: SongRecord, rows: list[ProblemRow]) -> list[ProblemRow]:
+        """The rows, with the issues ignored in this song marked."""
+        ignored = self.ignores.of(record.folder)
+        return [replace(row, ignored=True) if row.key in ignored else row for row in rows]
+
+    def set_ignored(self, rows: Sequence[ProblemRow], ignored: bool) -> None:
+        """Ignore issues in their songs, or stop ignoring them. Kept between runs.
+
+        Ignored issues are not counted, so a song whose only issues are ignored
+        shows no ❌ or ⚠️. The errors window still lists them, greyed out.
+        """
+        by_song: dict[int, tuple[SongRecord, list[ProblemRow]]] = {}
+        for row in rows:
+            if isinstance(row.song, SongRecord):
+                by_song.setdefault(id(row.song), (row.song, []))[1].append(row)
+        for record, found in by_song.values():
+            self.ignores.set(record.folder, [row.key for row in found], ignored)
+        records = [record for record, _ in by_song.values()]
+        self._recount(records)
+        self.model.refresh(records)
+        self._refresh_problem_rows(records)
+        self.update_status()
 
     def _refresh_problem_rows(self, records: Sequence[SongRecord]) -> None:
         """Update the open errors window for songs whose multipliers or values changed."""
@@ -1671,7 +1713,11 @@ class MainWindow(QMainWindow):
         rules = self.rules
         for record in records:
             counts = rules.count(
-                record.found, record.multipliers, record.value("song_length"), record.audio_seconds
+                record.found,
+                record.multipliers,
+                record.value("song_length"),
+                record.audio_seconds,
+                self.ignores.of(record.folder),
             )
             record.errors, record.warnings = counts if counts is not None else (None, None)
 
@@ -1680,8 +1726,8 @@ class MainWindow(QMainWindow):
     def fix_choices(self) -> dict[str, str]:
         """How to fix each kind of mistake that can be fixed, from Settings."""
         return {
-            code: str(self.settings.value(f"fixes/{code}", default_choice(code)))
-            for code in (*SAFE, *CHOICES)
+            code: str(self.settings.value(f"fixes/{code}", default_fix(code)))
+            for code in (*SAFE, *OWN_FIXES, *CHOICES)
         }
 
     def open_settings(self) -> None:
@@ -1709,11 +1755,8 @@ class MainWindow(QMainWindow):
             return
         choices = tuple(sorted(self.fix_choices().items()))
         items = [(folder, tuple(found)) for folder, found in problems.items()]
-        planned: list[tuple[tuple[Path, tuple[jobs.Problem, ...]], Any]] = []
 
-        def reviewed(worker: Worker) -> None:
-            if worker.cancelled:
-                return
+        def reviewed(planned: list[tuple[FixItem, Any]]) -> None:
             review_items = []
             ready = []
             for item, result in planned:
@@ -1722,12 +1765,25 @@ class MainWindow(QMainWindow):
                     error = jobs.describe(result)
                     review_items.append(ReviewItem(record.title(), error=error))
                     continue
-                lines = [_fix_line(problem, what, "Fix") for problem, what in result.fixed]
-                lines += [_change_line(change) for change in result.changes]
-                lines += [_fix_line(problem, why, "Not fixed") for problem, why in result.skipped]
+                # Each fix can be unticked; files and what is not fixed are only shown.
+                ticks: list[tuple[str, object]] = [
+                    (_fix_line(problem, what, "Fix"), (item[0], problem))
+                    for problem, what in result.fixed
+                ]
+                files = [_change_line(change) for change in result.changes]
+                skipped = [_fix_line(problem, why, "Not fixed") for problem, why in result.skipped]
                 created = sum(change.creates for change in result.changes)
                 review_items.append(
-                    ReviewItem(record.title(), lines, files=len(result.changes), created=created)
+                    ReviewItem(
+                        record.title(),
+                        files=len(result.changes),
+                        created=created,
+                        choices=ticks,
+                        groups=[
+                            ("Files that will change", files),
+                            ("Will not be fixed", skipped),
+                        ],
+                    )
                 )
                 if result.changes:
                     ready.append(item)
@@ -1745,18 +1801,62 @@ class MainWindow(QMainWindow):
             review = ReviewDialog(self, "Fix problems", review_items, accept="Fix…", note=note)
             if not self.run_dialog(review):
                 return
-            summary = files_summary(review.songs, review.files, review.created)
-            if not confirm_irreversible(
-                self, "Fix these problems?", summary, confirm="Fix", backup=backup
-            ):
+            if review.everything_kept:
+                summary = files_summary(review.songs, review.files, review.created)
+                self._confirm_fixes(choices, ready, records, backup, summary)
                 return
-            self._apply_fixes(choices, ready, records, backup)
+            # Some were unticked: plan again for the rest, so the files counted, and
+            # then changed, are only theirs.
+            kept = set(review.kept())
+            fewer = [
+                (folder, tuple(p for p in found if (folder, p) in kept)) for folder, found in ready
+            ]
+            fewer = [(folder, found) for folder, found in fewer if found]
+            if fewer:
+                self._plan_fixes(choices, fewer, lambda again: replanned(again, backup))
+
+        def replanned(planned: list[tuple[FixItem, Any]], backup: Path) -> None:
+            ready = [item for item, result in planned if getattr(result, "changes", None)]
+            if not ready:
+                self.inform("Fix problems", "Nothing that is still ticked needs changing.")
+                return
+            results = [result for item, result in planned if item in ready]
+            files = sum(len(result.changes) for result in results)
+            created = sum(change.creates for result in results for change in result.changes)
+            summary = files_summary(len(ready), files - created, created)
+            self._confirm_fixes(choices, ready, records, backup, summary)
+
+        self._plan_fixes(choices, items, reviewed)
+
+    def _plan_fixes(
+        self,
+        choices: tuple[tuple[str, str], ...],
+        items: list[FixItem],
+        then: Callable[[list[tuple[FixItem, Any]]], None],
+    ) -> None:
+        """Work out what fixing would change, without changing anything, then go on."""
+        planned: list[tuple[FixItem, Any]] = []
+
+        def finished(worker: Worker) -> None:
+            if not worker.cancelled:
+                then(planned)
 
         worker = Worker(
             lambda: jobs.run_in_pool(jobs.FixJob(choices), items, jobs.default_workers(len(items)))
         )
         worker.results.connect(planned.extend)
-        self._start(worker, "Planning fixes", len(items), reviewed)
+        self._start(worker, "Planning fixes", len(items), finished)
+
+    def _confirm_fixes(
+        self,
+        choices: tuple[tuple[str, str], ...],
+        items: list[FixItem],
+        records: dict[Path, SongRecord],
+        backup: Path,
+        summary: str,
+    ) -> None:
+        if confirm_irreversible(self, "Fix these problems?", summary, confirm="Fix", backup=backup):
+            self._apply_fixes(choices, items, records, backup)
 
     def _apply_fixes(
         self,
