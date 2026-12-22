@@ -93,7 +93,7 @@ chart as a different song, with its own leaderboard.
 The bass drum icon (`src/backbeat/icons/backbeat.png`) is by Magnific. Help ▸ About
 Backbeat credits it too.
 
-The following sources were used in the development of chartography, the package that powers the backend of Backbeat.
+The following sources were used in the development of [chartography](https://github.com/bburrowes/chartography), the package that powers the backend of Backbeat.
 - [scan-chart](https://github.com/Geomitron/scan-chart) by Geomitron (MIT licence), the
   library behind [Bridge](https://github.com/Geomitron/Bridge). `validate()` and
   `validate_folder()` are ports of its checks, and the chart readers follow its rules, which match Clone Hero's.
