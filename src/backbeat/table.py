@@ -30,8 +30,16 @@ from PySide6.QtGui import (
     QPixmap,
     QTextDocument,
 )
-from PySide6.QtWidgets import QApplication, QStyle, QStyledItemDelegate, QStyleOptionViewItem
+from PySide6.QtWidgets import (
+    QApplication,
+    QLineEdit,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QWidget,
+)
 
+from backbeat.completion import FieldCompleter, field_keys
 from backbeat.fields import can_write, has_tags, label, rich_html, strip_tags
 from backbeat.songs import SongRecord
 
@@ -227,19 +235,19 @@ WARNING_ICON: Final = "\u26a0\ufe0f"  # ⚠️
 def _problem_icon(record: SongRecord) -> str:
     """❌ for a song with errors, ⚠️ for one with warnings, and nothing otherwise.
 
-    Star power multipliers out of range count too, as soon as they are known.
+    Star power multipliers out of range count too, as soon as they are known, and
+    Settings decide how much checks that are not Bridge's count.
     """
-    if record.error_count:
+    if record.errors:
         return ERROR_ICON
-    return WARNING_ICON if record.warning_count else ""
+    return WARNING_ICON if record.warnings else ""
 
 
 def _problem_sort(record: SongRecord) -> SortKey:
     """Errors before warnings, both before clean songs, and unchecked ones last."""
-    errors, warnings = record.error_count, record.warning_count
-    if not errors and not warnings and (record.errors is None or record.warnings is None):
+    if record.errors is None or record.warnings is None:
         return None
-    return (0, -bool(errors) * 2 - bool(warnings))
+    return (0, -bool(record.errors) * 2 - bool(record.warnings))
 
 
 COLUMNS: Final[tuple[Column, ...]] = (
@@ -474,13 +482,14 @@ class SongModel(QAbstractTableModel):
 
     def _tooltip(self, record: SongRecord, column: Column) -> str | None:
         if column.id == "problems":
-            errors, warnings = record.error_count, record.warning_count
+            errors, warnings = record.errors, record.warnings
+            later = "" if record.found is not None else " Not checked for other mistakes yet."
+            if errors is None or warnings is None:
+                return "Not checked for mistakes yet"
             if not errors and not warnings:
-                if record.errors is None or record.warnings is None:
-                    return "Not checked for mistakes yet"
-                return "No errors or warnings"
-            counts = [f"{errors or 0:,} errors", f"{warnings or 0:,} warnings"]
-            return f"{', '.join(counts)}. Select the song and press Chart errors to see them."
+                return "No errors or warnings" + later
+            counts = f"{errors:,} errors, {warnings:,} warnings"
+            return f"{counts}. Select the song and press Chart errors to see them.{later}"
         lines = []
         if column.icons and column.key and record.value(column.key):
             # The icon hides the number, so say what is in song.ini.
@@ -573,8 +582,20 @@ class SongModel(QAbstractTableModel):
 class RichTextDelegate(QStyledItemDelegate):
     """Draws text with its colours, bold and italics, as games show it.
 
-    Cells without tags are drawn as usual, which is faster.
+    Cells without tags are drawn as usual, which is faster. Editing a cell
+    suggests the other fields after ``=``, as the panel does.
     """
+
+    def createEditor(  # noqa: N802 - Qt's name.
+        self, parent: QWidget, option: QStyleOptionViewItem, index: Index
+    ) -> QWidget:
+        editor = super().createEditor(parent, option, index)
+        column = COLUMNS[index.column()]
+        record = index.data(RECORD_ROLE)
+        if isinstance(editor, QLineEdit) and column.key and isinstance(record, SongRecord):
+            own = column.key
+            FieldCompleter(editor, lambda: field_keys(record.keys(), leave_out=own))
+        return editor
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: Index) -> None:
         icon = index.data(ICON_ROLE)

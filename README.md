@@ -23,9 +23,16 @@ separate build step.
   column menu, and every track's is in the panel. Results are saved in
   `%LOCALAPPDATA%\Backbeat\multipliers.sqlite3`, and only songs whose chart, or
   `song.ini` settings that affect scoring, changed are worked out again.
-  An Expert multiplier below 4.0x or above 5.6x is an error; otherwise, below 4.7x or
-  above 5.3x is a warning. Both show in the ❌/⚠️ column and in Check for mistakes, and
-  cannot be fixed by Backbeat.
+  An Expert multiplier below 4.1x or above 5.6x is a warning. It shows in the ⚠️ column
+  and in Check for mistakes, and cannot be fixed by Backbeat. The range, and whether
+  it is an error, a warning, info or off, are under Edit ▸ Settings ▸ Checks.
+- **Song length**: a `song_length` more than a second away from how long the longest
+  audio file lasts is an error. The allowed difference and the severity are under
+  Edit ▸ Settings ▸ Checks. Editing `song_length` clears it at once, before saving.
+- **Checks that are not Bridge's**, chartography's own (such as backgrounds of the wrong
+  size, or unknown notes found while reading), can each be made an error, a warning or
+  info, or turned off, on the same tab. Bridge's own checks always keep Bridge's
+  severity, so results match Bridge. Changes apply at once, without checking again.
 - **Statistics**, a button in the panel, shows everything chartography knows about a
   song: tempo, time signatures, events, lyrics and vocals, and for each track its
   notes, lanes or pads, modifiers, phrases, scoring, notes per section and a graph of
@@ -39,11 +46,23 @@ separate build step.
   songs. Where they differ, a field shows "Multiple values". Typing there sets the value
   for every selected song. ✕ removes the key. "Add field…" adds any other key. Escape
   puts back a value you are typing. Double-click or F2 on a cell edits that one song.
+  Type `=` and another field's key, such as `=album_track` in Playlist track, to copy
+  each song's own value of that field. Songs without it are left alone, and the status
+  bar says which. Start with `==` for a value that really begins with `=`.
+  Typing `=` opens a list of fields, which narrows as you type. Up and down move
+  through it, Tab completes the chosen field, and Enter completes it and applies it.
 - **Listen** with the player under the album art. It plays every audio stem of the
   song mixed together, leaving out `preview` and `crowd`. Click or drag the bar to seek.
   It plays through Windows' default output; choose another under View ▸ Audio output.
+  ⏱ beside Preview start sets it to where the player's playhead is.
+- **Worked-out values**: ⌀ beside Band sets each selected song's `diff_band` to the
+  average of that song's other `diff_*` ratings, rounded, leaving out -1. ♪ beside Song
+  length sets each selected song's `song_length` to exactly how long its longest audio
+  file lasts. Songs that cannot be worked out are left alone, and the status bar says
+  which.
 - **Edits are staged.** Changed cells are highlighted until saved. Ctrl+Z and Ctrl+Y
-  undo and redo. Edit ▸ Discard edits drops them for the selected songs.
+  undo and redo. Edit ▸ Discard edits drops them for the selected songs, and Edit ▸
+  Discard all edits drops every one, in every song. Both can be undone.
 - **Save** with Ctrl+S. You first see every change for every song, then a confirmation.
   Originals are copied to `%LOCALAPPDATA%\Backbeat\backups\<date and time>`, which you
   can change under File. A song without `song.ini` gets one, started from the chart.

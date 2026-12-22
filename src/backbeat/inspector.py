@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Final
 
@@ -40,12 +40,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from backbeat.audio import StreamFactory
+from backbeat.audio import StreamFactory, length, song_audio
+from backbeat.completion import FieldCompleter, field_keys
 from backbeat.fields import BY_KEY, FIELDS, GROUPS, OTHER_GROUP, can_write, label, rich_html
 from backbeat.player import AudioPanel
-from backbeat.songs import SongRecord
+from backbeat.songs import BAND_KEY, SongRecord, band_difficulty, fill
 
 Change = tuple[SongRecord, str, str | None]
+PREVIEW_KEY = "preview_start_time"  # Milliseconds into the audio.
+LENGTH_KEY = "song_length"  # Milliseconds.
 
 DIFFICULTIES: Final = ("Expert", "Hard", "Medium", "Easy")
 TRACK_COLUMNS: Final = (
@@ -216,14 +219,27 @@ class FieldRow(QWidget):
         self.edit = FieldEdit(key)
         self.edit.setObjectName("fieldEdit")
         self.edit.editingFinished.connect(self._commit)
+        # Typing = suggests the other fields, to copy one of them.
+        self.completer = FieldCompleter(
+            self.edit, lambda: field_keys(inspector._keys(), leave_out=key)
+        )
         self.remove = QToolButton()
         self.remove.setText("✕")
         self.remove.setAutoRaise(True)
-        # Disabled once the key is gone, so it must not hold focus: see multiplier_button.
+        # Disabled once the key is gone, so it must not hold focus: see path_button.
         self.remove.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.remove.setToolTip(f"Remove {key} from the selected songs")
         self.remove.clicked.connect(self._remove)
         layout.addWidget(self.edit, 1)
+        # Some fields can be worked out: see TOOLS.
+        self.tool: QToolButton | None = None
+        if key in TOOLS:
+            self.tool = QToolButton()
+            self.tool.setText(TOOLS[key])
+            self.tool.setAutoRaise(True)
+            self.tool.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # See remove.
+            self.tool.clicked.connect(self._use_tool)
+            layout.addWidget(self.tool)
         layout.addWidget(self.remove)
         field = BY_KEY.get(key)
         self.hint = field.hint if field else ""
@@ -246,12 +262,24 @@ class FieldRow(QWidget):
         self.edit.show_value(text, placeholder)
         self.edit.setReadOnly(not writable)
         self.remove.setEnabled(writable and bool(present))
+        if self.tool is not None:
+            usable, tip = True, TOOL_TIPS[self.key]
+            if self.key == PREVIEW_KEY:  # Only one song's audio is in the player.
+                usable = len(records) == 1 and self.inspector.audio.has_audio
+                if not usable:
+                    tip = "Select one song with audio to set its preview from the player"
+            self.tool.setEnabled(writable and usable)
+            self.tool.setToolTip(tip)
         self.edit.setProperty("staged", staged)
         self.edit.style().unpolish(self.edit)
         self.edit.style().polish(self.edit)
         tips = [f"song.ini key: {self.key}"]
         if self.hint:
             tips.append(self.hint)
+        tips.append(
+            "Type =another_key, such as =album_track, to copy each song's own value of that "
+            "field. Start with == for a value that begins with =."
+        )
         if not can_write(self.key):
             tips.append("This key cannot be written back, so it is read-only.")
         if len(distinct) + (len(present) < len(values)) > 1:
@@ -280,6 +308,45 @@ class FieldRow(QWidget):
     def _remove(self) -> None:
         self.inspector.apply(self.key, None, f"Remove {label(self.key)}")
 
+    def _use_tool(self) -> None:
+        inspector, key = self.inspector, self.key
+        if key == PREVIEW_KEY:
+            milliseconds = round(inspector.audio.playhead * 1000)
+            inspector.apply(key, str(milliseconds), f"Set {label(key)} from the player")
+        elif key == BAND_KEY:
+            inspector.apply_each(
+                key,
+                [(record, band_difficulty(record)) for record in inspector.records],
+                f"Set {label(key)} to the average difficulty",
+                "without other difficulty ratings",
+            )
+        elif key == LENGTH_KEY:
+            inspector.apply_each(
+                key,
+                [(record, _audio_milliseconds(record)) for record in inspector.records],
+                f"Set {label(key)} from the audio",
+                "without audio that can be read",
+            )
+
+
+TOOLS: Final = {PREVIEW_KEY: "⏱", BAND_KEY: "⌀", LENGTH_KEY: "♪"}
+"""Fields with a button that works out their value, and the button's text."""
+TOOL_TIPS: Final = {
+    PREVIEW_KEY: "Set the preview to start where the player's playhead is",
+    BAND_KEY: (
+        "Set each selected song's band difficulty to the average of its own other "
+        "difficulty ratings, rounded. Ratings of -1 are left out."
+    ),
+    LENGTH_KEY: "Set each selected song's length to exactly how long its audio lasts",
+}
+
+
+def _audio_milliseconds(record: SongRecord) -> str | None:
+    """How long a song's longest audio file lasts, in whole milliseconds, if it has any."""
+    if record.audio_seconds is None:  # Not checked in the background yet.
+        record.audio_seconds = length(song_audio(record.folder)) or None
+    return None if record.audio_seconds is None else str(round(record.audio_seconds * 1000))
+
 
 class Inspector(QWidget):
     """Shows the selected songs, and stages edits to all of them at once."""
@@ -290,6 +357,7 @@ class Inspector(QWidget):
     lyrics_requested = Signal(object)
     errors_requested = Signal(object)
     stats_requested = Signal(object)
+    message = Signal(str)  # Something to tell the person, for the status bar.
 
     def __init__(self, audio_stream: Callable[[], StreamFactory | None] | None = None) -> None:
         """Make the panel.
@@ -745,19 +813,68 @@ class Inspector(QWidget):
             self.rows[focused_key].edit.setFocus()
 
     def apply(self, key: str, value: str | None, description: str) -> None:
-        """Stage a value for every selected song that can take it."""
+        """Stage a value for every selected song that can take it.
+
+        ``=other_key`` copies each song's own value of another field instead,
+        and ``==`` starts a value that really begins with ``=``: see ``songs.fill``.
+        """
+        filled = fill(self.records, value)
+        if filled.source is not None:
+            description = f"Copy {label(filled.source)} to {label(key)}"
+            if filled.missing:
+                self.message.emit(
+                    _left_alone(filled.missing, f"without {filled.source}", len(self.records))
+                )
+        self._stage(key, filled.values, description)
+
+    def apply_each(
+        self,
+        key: str,
+        values: Sequence[tuple[SongRecord, str | None]],
+        description: str,
+        why_not: str,
+    ) -> None:
+        """Stage a value worked out for each selected song, as one step to undo.
+
+        Args:
+            key: The field.
+            values: Each song and its value. ``None`` leaves that song alone.
+            description: What it does, for Undo.
+            why_not: What songs left alone lack, such as "without audio".
+        """
+        left = tuple(record for record, value in values if value is None)
+        if left:
+            self.message.emit(_left_alone(left, why_not, len(values)))
+        self._stage(
+            key, [(record, value) for record, value in values if value is not None], description
+        )
+
+    def _stage(
+        self, key: str, values: Iterable[tuple[SongRecord, str | None]], description: str
+    ) -> None:
         changes: list[Change] = []
-        for record in self.records:
+        for record, new in values:
             old = record.value(key)
             # Clearing a box that showed "Not set" does not add a blank key.
-            if record.editable and old != value and not (value == "" and old is None):
-                changes.append((record, key, value))
+            if record.editable and old != new and not (new == "" and old is None):
+                changes.append((record, key, new))
         if changes:
             count = len({id(change[0]) for change in changes})
             text = f"{description} ({count:,} songs)" if count > 1 else description
             self.stage_requested.emit(changes, text)
         elif key in self.rows:
             self.rows[key].update_from(self.records)
+
+
+def _left_alone(records: Sequence[SongRecord], why: str, total: int) -> str:
+    """Says which songs were left alone, and why, such as "without album_track"."""
+    count = len(records)
+    if count == total:
+        return f"No selected song could be changed: all are {why}."
+    names = ", ".join(record.title() for record in records[:3])
+    more = f" and {count - 3:,} more" if count > 3 else ""
+    songs = "song" if count == 1 else "songs"
+    return f"{count:,} {songs} {why} were left alone: {names}{more}."
 
 
 def _rich_title(song: SongRecord) -> str:

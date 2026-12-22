@@ -1,7 +1,7 @@
 [project]
 name = "backbeat"
 version = "0.1.0"
-description = "View and bulk edit Clone Hero charts and their song.ini files"
+description = "Advanced chart library manager for Clone Hero/YARG."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [

@@ -67,7 +67,14 @@ from PySide6.QtWidgets import (
 )
 
 from backbeat import backups, jobs
-from backbeat.audio import SYSTEM_DEFAULT, StreamFactory, output_devices, sound_card
+from backbeat.audio import (
+    SYSTEM_DEFAULT,
+    StreamFactory,
+    length,
+    output_devices,
+    song_audio,
+    sound_card,
+)
 from backbeat.backups import Entry
 from backbeat.cache import MultiplierCache
 from backbeat.dialogs import (
@@ -89,13 +96,8 @@ from backbeat.dialogs import (
 from backbeat.fields import label
 from backbeat.inspector import Change, Inspector
 from backbeat.player import DEFAULT_VOLUME
-from backbeat.songs import (
-    HIGH_MULTIPLIER,
-    LOW_MULTIPLIER,
-    SongRecord,
-    multiplier_problems,
-    read_record,
-)
+from backbeat.rules import DEFAULT, OWN_CHECKS, SONG_LENGTH, Rules
+from backbeat.songs import SongRecord, fill, read_record
 from backbeat.stats_window import StatsDialog
 from backbeat.table import (
     COLUMN_IDS,
@@ -169,12 +171,14 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowIcon(app_icon())
         self.settings = settings or QSettings("Backbeat", "Backbeat")
+        self.rules = self.read_rules()  # How much checks that are not Bridge's count.
         self.root: Path | None = None
         self.auto_analyse = True
         self._task: Worker | None = None
         self._analysis: Worker | None = None
         self._problems: ProblemsDialog | None = None
-        self._checked: set[int] = set()  # Songs the errors window checked, by id.
+        # Each song the errors window checked, by id, with its result.
+        self._checked: dict[int, tuple[SongRecord, Any]] = {}
         self._backup_folders: set[Path] = set()  # Given out, so none is given twice.
         # One process, kept for later requests, so each one does not wait for it to start.
         self._multiplier_pool: ProcessPoolExecutor | None = None
@@ -194,9 +198,7 @@ class MainWindow(QMainWindow):
 
         self.thumbnails = Thumbnails()
         self.model = SongModel(self.thumbnails, self)
-        self.model.edit_requested.connect(
-            lambda record, key, value: self.stage([(record, key, value)], f"Edit {label(key)}")
-        )
+        self.model.edit_requested.connect(self.edit_cell)
         self.proxy = SongProxy(self)
         self.proxy.setSourceModel(self.model)
 
@@ -209,6 +211,7 @@ class MainWindow(QMainWindow):
             lambda percent: self.settings.setValue("audio/volume", percent)
         )
         self.inspector.stage_requested.connect(self.stage)
+        self.inspector.message.connect(lambda text: self.statusBar().showMessage(text, 10000))
         self.inspector.add_field_requested.connect(self.add_field)
         self.inspector.path_requested.connect(self.draw_path)
         self.inspector.lyrics_requested.connect(self.show_lyrics)
@@ -371,6 +374,11 @@ class MainWindow(QMainWindow):
         self.discard_action = a(
             "&Discard edits to selected songs", self.discard_selected, tip="Can be undone"
         )
+        self.discard_all_action = a(
+            "Discard a&ll edits",
+            self.discard_all,
+            tip="Drop every unsaved edit in every song, shown or not. Can be undone",
+        )
 
         self.explicit_action = a("Mark &explicit lyrics…", self.mark_explicit)
         self.resize_action = a("&Resize images…", lambda: self.change_images(None))
@@ -396,7 +404,7 @@ class MainWindow(QMainWindow):
         edit.addSeparator()
         edit.addActions([self.select_all_action, self.select_none_action, self.find_action])
         edit.addSeparator()
-        edit.addActions([self.add_field_action, self.discard_action])
+        edit.addActions([self.add_field_action, self.discard_action, self.discard_all_action])
         edit.addSeparator()
         edit.addAction(self.settings_action)
         songs = bar.addMenu("&Songs")
@@ -696,6 +704,24 @@ class MainWindow(QMainWindow):
 
     # --- Staging
 
+    def edit_cell(self, record: SongRecord, key: str, typed: str | None) -> None:
+        """Stage what was typed into one cell of the list.
+
+        As in the panel, ``=other_key`` copies the song's own value of another
+        field, and ``==`` starts a value that really begins with ``=``.
+        """
+        filled = fill([record], typed)
+        if filled.source is not None and filled.missing:
+            self.statusBar().showMessage(f"This song has no {filled.source}.", 8000)
+            self.model.refresh([record])  # Show the value it still has.
+            return
+        description = (
+            f"Copy {label(filled.source)} to {label(key)}"
+            if filled.source is not None
+            else f"Edit {label(key)}"
+        )
+        self.stage([(record, key, value) for record, value in filled.values], description)
+
     def stage(self, changes: Sequence[Change], text: str) -> None:
         """Stage edits as one step that can be undone."""
         changes = [change for change in changes if change[0].editable]
@@ -704,7 +730,10 @@ class MainWindow(QMainWindow):
 
     def songs_changed(self, records: Iterable[SongRecord]) -> None:
         """Show that songs changed."""
+        records = list(records)
+        self._recount(records)  # An edit to song_length can fix, or make, a mistake.
         self.model.refresh(records)
+        self._refresh_problem_rows(records)
         self.inspector.refresh()
         self.update_status()
 
@@ -725,13 +754,18 @@ class MainWindow(QMainWindow):
 
     def discard_selected(self) -> None:
         """Drop the unsaved edits of the selected songs. This can be undone."""
+        self._discard(self.selected_records(), "Discard edits")
+
+    def discard_all(self) -> None:
+        """Drop every unsaved edit, in every song, shown or not. This can be undone."""
+        self._discard(self.dirty_records(), "Discard all edits")
+
+    def _discard(self, records: Iterable[SongRecord], text: str) -> None:
         changes: list[Change] = [
-            (record, key, record.disk.get(key))
-            for record in self.selected_records()
-            for key in list(record.staged)
+            (record, key, record.disk.get(key)) for record in records for key in list(record.staged)
         ]
         if changes:
-            self.stage(changes, "Discard edits")
+            self.stage(changes, text)
 
     def _may_discard(self, action: str) -> bool:
         dirty = self.dirty_records()
@@ -777,6 +811,7 @@ class MainWindow(QMainWindow):
             action.setEnabled(bool(selected) and not busy)
         self.add_field_action.setEnabled(bool(selected))
         self.discard_action.setEnabled(any(r.dirty for r in self.inspector.records))
+        self.discard_all_action.setEnabled(bool(dirty))
         self.rescan_action.setEnabled(self.root is not None and not busy)
 
     # --- Background work
@@ -1071,8 +1106,9 @@ class MainWindow(QMainWindow):
                 changed.append(record)
             self._multiplier_count += len(batch)
             self._show_multiplier_progress()
+            self._recount(changed)  # Out of range, they are mistakes.
             self.model.refresh(changed)
-            self._show_new_multipliers(changed)  # They can be errors or warnings.
+            self._refresh_problem_rows(changed)
             if any(record in self.inspector.records for record in changed):
                 self.inspector.refresh_details()
 
@@ -1171,7 +1207,7 @@ class MainWindow(QMainWindow):
         Only what was already done, or is under way, is done again.
         """
         records = list(records)
-        again = [record for record in records if record.errors is not None]
+        again = [record for record in records if record.found is not None]
         if again:
             self.start_analysis(again)
         working = self._multiplier_feed is not None
@@ -1187,10 +1223,11 @@ class MainWindow(QMainWindow):
                 not checked yet is checked as well.
         """
         for record in again:
-            record.errors = record.warnings = None
+            record.found = None
+        self._recount(again)
         if self._analysis is not None:
             return  # Songs waiting are picked up when the running analysis ends.
-        records = [record for record in self.model.records if record.errors is None]
+        records = [record for record in self.model.records if record.found is None]
         if not records:
             return
         by_chart = {record.chart: record for record in records}
@@ -1211,14 +1248,16 @@ class MainWindow(QMainWindow):
                 record = by_chart[chart]
                 if isinstance(result, BaseException):  # The check itself failed.
                     record.analysis_error = f"Song could not be checked: {jobs.describe(result)}"
-                    record.errors, record.warnings = 1, 0
+                    record.found = (("Error", "not-checked"),)
                 else:
-                    record.errors, record.warnings = result.errors, result.warnings
+                    record.found = result.found
+                    record.audio_seconds = result.audio_seconds
                     if result.stats is not None:
                         record.stats, record.analysis_error = result.stats, None
                     elif record.scan_error is None:
                         record.analysis_error = f"Notes could not be read: {result.error}"
                 changed.append(record)
+            self._recount(changed)
             self._analysed += len(batch)
             self.analysis_label.setText(f"Checking songs {self._analysed:,} / {len(records):,}")
             self.analysis_progress.setValue(self._analysed)
@@ -1235,7 +1274,7 @@ class MainWindow(QMainWindow):
                 column = self.proxy.sortColumn()
                 if column >= 0 and COLUMNS[column].id in ANALYSIS_COLUMNS:
                     self.proxy.resort()
-                if not worker.cancelled and any(r.errors is None for r in self.model.records):
+                if not worker.cancelled and any(r.found is None for r in self.model.records):
                     self.start_analysis()  # Songs that changed while this one ran.
 
         worker.results.connect(arrived)
@@ -1496,13 +1535,12 @@ class MainWindow(QMainWindow):
         self._problems = dialog
         dialog.show()
 
-        self._checked = set()
+        self._checked = {}
 
         def arrived(batch: list[tuple[Path, Any]]) -> None:
             rows = []
             for folder, result in batch:
                 rows += self._problem_rows(by_folder[folder], result)
-                self._checked.add(id(by_folder[folder]))
             dialog.add(rows)
             self.model.refresh(by_folder[folder] for folder, _ in batch)
 
@@ -1519,52 +1557,121 @@ class MainWindow(QMainWindow):
     def _problem_rows(self, record: SongRecord, result: Any) -> list[ProblemRow]:
         """Rows for the errors window from a song's check, updating its counts too.
 
-        Star power multipliers out of range are added, if they are known yet.
+        The result is kept, so the rows can be made again when Settings change or
+        multipliers arrive. Settings decide the severity of checks that are not
+        Bridge's, and checks turned off are left out. Star power multipliers out of
+        range are added, if they are known yet.
         """
+        self._checked[id(record)] = (record, result)
+        rules = self.rules
+        multipliers = [
+            ProblemRow(record, record.title(), p.severity, p.code, p.message, p.instrument)
+            for p in rules.multiplier_problems(record.multipliers)
+        ]
+        if record.audio_seconds is None:  # Not checked in the background yet.
+            record.audio_seconds = length(song_audio(record.folder)) or None
+        mismatch = rules.length_problem(record.value("song_length"), record.audio_seconds)
+        if mismatch is not None:
+            multipliers.append(
+                ProblemRow(
+                    record,
+                    record.title(),
+                    mismatch.severity,
+                    SONG_LENGTH,
+                    mismatch.message,
+                    "song.ini",
+                )
+            )
         if isinstance(result, BaseException):
             message = jobs.describe(result)
             failed = ProblemRow(record, record.title(), "Error", "not-checked", message, "")
-            return [failed, *self._multiplier_rows(record)]
+            return [failed, *multipliers]
         # The same check as in the background, so its counts can be updated.
-        record.errors = sum(problem.severity == "Error" for problem in result)
-        record.warnings = sum(problem.severity == "Warning" for problem in result)
-        return self._multiplier_rows(record) + [
-            ProblemRow(
-                record,
-                record.title(),
-                problem.severity,
-                problem.code,
-                problem.message,
-                problem.source,
-                jobs.timestamp(problem.seconds),
-                problem.section,
-                problem,
+        record.found = tuple((problem.severity, problem.code) for problem in result)
+        self._recount([record])
+        rows = []
+        for problem in result:
+            severity = rules.severity(problem.code, problem.severity)
+            if severity is None:  # Turned off in Settings.
+                continue
+            rows.append(
+                ProblemRow(
+                    record,
+                    record.title(),
+                    severity,
+                    problem.code,
+                    problem.message,
+                    problem.source,
+                    jobs.timestamp(problem.seconds),
+                    problem.section,
+                    problem,
+                )
             )
-            for problem in result
-        ]
+        return multipliers + rows
 
-    @staticmethod
-    def _multiplier_rows(record: SongRecord) -> list[ProblemRow]:
-        """Rows for Expert tracks whose average multiplier is out of range. Not fixable."""
-        return [
-            ProblemRow(record, record.title(), p.severity, p.code, p.message, p.instrument)
-            for p in multiplier_problems(record.multipliers)
-        ]
-
-    def _show_new_multipliers(self, records: Sequence[SongRecord]) -> None:
-        """Update the open errors window for songs whose multipliers just arrived."""
+    def _refresh_problem_rows(self, records: Sequence[SongRecord]) -> None:
+        """Update the open errors window for songs whose multipliers or values changed."""
         dialog = self._problems
         if dialog is None:
             return
         for record in records:
-            if id(record) not in self._checked:
-                continue
-            kept = [
-                row
-                for row in dialog.rows
-                if row.song is record and row.code not in (LOW_MULTIPLIER, HIGH_MULTIPLIER)
-            ]
-            dialog.replace(record, self._multiplier_rows(record) + kept)
+            if id(record) in self._checked:
+                dialog.replace(record, self._problem_rows(*self._checked[id(record)]))
+
+    # --- Rules for checks that are not Bridge's
+
+    def read_rules(self) -> Rules:
+        """The person's choices for checks that are not Bridge's, from Settings."""
+        default = Rules()
+
+        def number(key: str, fallback: float) -> float:
+            try:
+                return float(str(self.settings.value(key, fallback)))
+            except ValueError:
+                return fallback
+
+        return Rules(
+            severities={
+                code: str(self.settings.value(f"checks/{code}", DEFAULT)) for code in OWN_CHECKS
+            },
+            multiplier_low=number("checks/multiplier_low", default.multiplier_low),
+            multiplier_high=number("checks/multiplier_high", default.multiplier_high),
+            multiplier_severity=str(
+                self.settings.value("checks/multiplier_severity", default.multiplier_severity)
+            ),
+            length_tolerance_ms=round(
+                number("checks/length_tolerance", default.length_tolerance_ms)
+            ),
+            length_severity=str(
+                self.settings.value("checks/length_severity", default.length_severity)
+            ),
+        )
+
+    def save_rules(self, rules: Rules) -> None:
+        """Keep the choices, and count every song's mistakes again with them."""
+        for code in OWN_CHECKS:
+            self.settings.setValue(f"checks/{code}", rules.severities.get(code, DEFAULT))
+        self.settings.setValue("checks/multiplier_low", rules.multiplier_low)
+        self.settings.setValue("checks/multiplier_high", rules.multiplier_high)
+        self.settings.setValue("checks/multiplier_severity", rules.multiplier_severity)
+        self.settings.setValue("checks/length_tolerance", rules.length_tolerance_ms)
+        self.settings.setValue("checks/length_severity", rules.length_severity)
+        self.rules = rules
+        self._recount(self.model.records)
+        self.model.refresh(self.model.records)
+        if self.proxy.sortColumn() == COLUMN_IDS["problems"]:
+            self.proxy.resort()
+        self._refresh_problem_rows([record for record, _ in self._checked.values()])
+        self.update_status()
+
+    def _recount(self, records: Iterable[SongRecord]) -> None:
+        """Count errors and warnings again, with the rules and multipliers known now."""
+        rules = self.rules
+        for record in records:
+            counts = rules.count(
+                record.found, record.multipliers, record.value("song_length"), record.audio_seconds
+            )
+            record.errors, record.warnings = counts if counts is not None else (None, None)
 
     # --- Fixing problems
 
@@ -1577,11 +1684,12 @@ class MainWindow(QMainWindow):
 
     def open_settings(self) -> None:
         """Show the Settings dialog, and keep what is chosen."""
-        dialog = SettingsDialog(self, self.fix_choices())
+        dialog = SettingsDialog(self, self.fix_choices(), self.rules)
         if not self.run_dialog(dialog):
             return
         for code, choice in dialog.choices().items():
             self.settings.setValue(f"fixes/{code}", choice)
+        self.save_rules(dialog.rules())
         if self._problems is not None:
             self._problems._fill()  # The Fix column depends on the choices.
 
