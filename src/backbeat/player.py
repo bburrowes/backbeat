@@ -176,6 +176,19 @@ class AudioPanel(QWidget):
 
     # --- What to play
 
+    @property
+    def has_audio(self) -> bool:
+        """Whether the song shown has audio to play."""
+        return bool(self._paths)
+
+    @property
+    def playhead(self) -> float:
+        """Seconds into the audio where the bar is: where it is playing, or paused,
+        or where it will start, if nothing has been played yet."""
+        if self.player is not None:
+            return self.player.position
+        return self._start
+
     def set_folder(self, folder: Path | None, start: float = 0.0) -> None:
         """Get ready to play a song folder's audio, stopping any other.
 

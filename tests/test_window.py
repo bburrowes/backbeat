@@ -9,12 +9,13 @@ from conftest import Answers, open_pack, picture, snapshot, wait_idle
 from PIL import Image
 from PySide6.QtCore import QByteArray, QItemSelectionModel, QPoint, QSettings, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QHeaderView, QLabel
+from PySide6.QtWidgets import QApplication, QHeaderView, QLabel, QLineEdit
 
 from backbeat import jobs
-from backbeat.dialogs import fix_label
+from backbeat.completion import KEY_ROLE, FieldCompleter
+from backbeat.dialogs import SettingsDialog, fix_label
 from backbeat.inspector import MULT_COLUMN, TRACK_COLUMNS, ArtHeader
-from backbeat.songs import HIGH_MULTIPLIER, LOW_MULTIPLIER
+from backbeat.rules import HIGH_MULTIPLIER, LOW_MULTIPLIER, OFF, SONG_LENGTH
 from backbeat.table import (
     COLUMN_IDS,
     COLUMNS,
@@ -1075,9 +1076,7 @@ def test_the_icon_and_its_credit(window: MainWindow) -> None:
     assert help_menu and window.about_action in help_menu[0].actions()  # type: ignore[union-attr]
 
 
-def test_multipliers_out_of_range_are_errors_or_warnings(
-    qtbot: Any, window: MainWindow, pack: Path
-) -> None:
+def test_multipliers_out_of_range_are_warnings(qtbot: Any, window: MainWindow, pack: Path) -> None:
     open_pack(qtbot, window, pack)
     column = COLUMN_IDS["problems"]
 
@@ -1087,25 +1086,75 @@ def test_multipliers_out_of_range_are_errors_or_warnings(
         return str(window.proxy.index(row.row(), column).data() or "")
 
     for record in window.model.records:
-        record.errors = record.warnings = 0  # Clean, as far as the check goes.
-    values = {"Alpha": 3.9, "Bravo": 5.7, "Charlie": 4.6, "Delta": 5.4, "Echo": 5.0}
+        record.found = ()  # Clean, as far as the check goes.
+    # By default, below 4.1x or above 5.6x is a warning.
+    values = {"Alpha": 4.05, "Bravo": 5.7, "Charlie": 4.1, "Delta": 5.6, "Echo": 5.0}
     for name, value in values.items():
         by_name(window, name).multipliers[("Guitar", "Expert")] = value
     by_name(window, "Foxtrot").multipliers[("Guitar", "Hard")] = 2.0  # Not Expert: ignored.
+    by_name(window, "Echo").found = (("Error", "no-audio"),)  # An error from the check wins.
+    window._recount(window.model.records)
     window.model.refresh(window.model.records)
-    assert [icon(n) for n in ("Alpha", "Bravo")] == [ERROR_ICON, ERROR_ICON]
-    assert [icon(n) for n in ("Charlie", "Delta")] == [WARNING_ICON, WARNING_ICON]
-    assert icon("Echo") == icon("Foxtrot") == ""
+    assert [icon(n) for n in ("Alpha", "Bravo")] == [WARNING_ICON, WARNING_ICON]
+    assert icon("Charlie") == icon("Delta") == icon("Foxtrot") == ""
+    assert icon("Echo") == ERROR_ICON
     window.table.sortByColumn(column, Qt.SortOrder.AscendingOrder)
-    assert set(names(window)[:2]) == {"Alpha", "Bravo"}
-    assert set(names(window)[2:4]) == {"Charlie", "Delta"}
+    assert names(window)[0] == "Echo"
+    assert set(names(window)[1:3]) == {"Alpha", "Bravo"}
 
     # Known before the check has run, they still show.
     alpha = by_name(window, "Alpha")
-    alpha.errors = alpha.warnings = None
-    assert alpha.error_count == 1 and alpha.warning_count is None
+    alpha.found = None
+    window._recount([alpha])
+    assert (alpha.errors, alpha.warnings) == (0, 1)
     window.model.refresh([alpha])
-    assert icon("Alpha") == ERROR_ICON
+    assert icon("Alpha") == WARNING_ICON
+
+
+def test_checks_that_are_not_bridges_can_be_tuned_in_settings(
+    qtbot: Any, window: MainWindow, pack: Path, answers: Answers
+) -> None:
+    open_pack(qtbot, window, pack)
+    alpha, bravo, charlie = (by_name(window, n) for n in ("Alpha", "Bravo", "Charlie"))
+    alpha.found = (("Warning", "unknown-note"), ("Error", "no-audio"))
+    bravo.found = (("Info", "background-size"),)
+    charlie.found = ()
+    charlie.multipliers[("Guitar", "Expert")] = 4.5
+    window._recount([alpha, bravo, charlie])
+    assert (alpha.errors, alpha.warnings, bravo.warnings, charlie.warnings) == (1, 1, 0, 0)
+
+    def choose(dialog: Any) -> None:
+        if isinstance(dialog, SettingsDialog):
+            assert dialog.tabs.tabText(1) == "Checks"
+            # Bridge's checks cannot be changed; chartography's own can.
+            assert "no-audio" not in dialog.check_boxes and "unknown-note" in dialog.check_boxes
+            assert dialog.multiplier_low.value() == 4.1 and dialog.multiplier_high.value() == 5.6
+            dialog.check_boxes["unknown-note"].setCurrentIndex(
+                dialog.check_boxes["unknown-note"].findData(OFF)
+            )
+            dialog.check_boxes["background-size"].setCurrentIndex(
+                dialog.check_boxes["background-size"].findData("Error")
+            )
+            dialog.multiplier_low.setValue(4.6)
+            severity = dialog.multiplier_severity
+            severity.setCurrentIndex(severity.findData("Error"))
+
+    answers.before_dialog = choose
+    window.open_settings()
+    answers.before_dialog = None
+    # Counted again at once, without checking again.
+    assert (alpha.errors, alpha.warnings) == (1, 0)  # The no-audio error is Bridge's: kept.
+    assert bravo.errors == 1
+    assert (charlie.errors, charlie.warnings) == (1, 0)  # 4.5x is now below 4.6x.
+    assert window.read_rules() == window.rules  # Kept in Settings.
+    assert window.rules.multiplier_low == 4.6
+
+    # Off hides a check in the errors window too; Error changes its severity there.
+    window.check_songs([alpha])
+    wait_idle(qtbot, window)
+    dialog = window._problems
+    assert dialog is not None
+    assert "unknown-note" not in {row.code for row in dialog.rows}
 
 
 def test_the_errors_window_lists_multipliers_out_of_range(
@@ -1119,13 +1168,277 @@ def test_the_errors_window_lists_multipliers_out_of_range(
     dialog = window._problems
     assert dialog is not None
     found = [row for row in dialog.rows if row.code == LOW_MULTIPLIER]
-    assert [(row.severity, row.source) for row in found] == [("Error", "Guitar")]
-    assert "3.500x, below 4.0x" in found[0].message
+    assert [(row.severity, row.source) for row in found] == [("Warning", "Guitar")]
+    assert "3.500x, below 4.1x" in found[0].message
     assert fix_label(LOW_MULTIPLIER, window.fix_choices()) == "No"
 
     # New multipliers arriving while the window is open update it.
-    bravo.multipliers[("Guitar", "Expert")] = 5.45
-    window._show_new_multipliers([bravo])
+    bravo.multipliers[("Guitar", "Expert")] = 5.75
+    window._refresh_problem_rows([bravo])
     codes = [(row.severity, row.code) for row in dialog.rows if row.song is bravo]
     assert ("Warning", HIGH_MULTIPLIER) in codes and LOW_MULTIPLIER not in dict(codes).values()
     assert len([c for c in codes if c[1] in (LOW_MULTIPLIER, HIGH_MULTIPLIER)]) == 1
+
+
+def test_a_field_can_copy_another_field(qtbot: Any, window: MainWindow, pack: Path) -> None:
+    open_pack(qtbot, window, pack)
+    alpha, bravo, charlie = (by_name(window, n) for n in ("Alpha", "Bravo", "Charlie"))
+    alpha.disk["album_track"] = "3"
+    bravo.disk["album_track"] = "7"
+    window.select_all()
+    window._selection_changed()
+    # Each song copies its own value; songs without one are left alone, and told of.
+    window.inspector.apply("playlist_track", "=album_track", "Set Playlist track")
+    assert (alpha.value("playlist_track"), bravo.value("playlist_track")) == ("3", "7")
+    assert charlie.value("playlist_track") is None
+    message = window.statusBar().currentMessage()
+    assert "without album_track were left alone" in message
+    assert window.undo_stack.undoText().startswith("Copy")
+    # One step to undo.
+    window.undo_stack.undo()
+    assert alpha.value("playlist_track") is None and bravo.value("playlist_track") is None
+
+    # Unsaved values can be copied too, so copies can be chained.
+    window.inspector.apply("album_track", "=year", "Set Album track")
+    assert alpha.value("album_track") == "1999" and bravo.value("album_track") == "2001"
+    # == starts a value that really begins with =.
+    window.inspector.apply("loading_phrase", "==50%", "Set Loading phrase")
+    assert alpha.value("loading_phrase") == "=50%"
+    # A field no song has copies nothing.
+    window.inspector.apply("genre", "=genrre", "Set Genre")
+    assert "all are without genrre" in window.statusBar().currentMessage()
+    assert alpha.value("genre") is None
+
+    # The same works in a cell of the list.
+    window.edit_cell(alpha, "album", "=name")
+    assert alpha.value("album") == "Alpha"
+    window.edit_cell(charlie, "album", "=album_track")
+    assert charlie.value("album") is None
+    assert "has no album_track" in window.statusBar().currentMessage()
+
+
+def test_typing_equals_suggests_fields(qtbot: Any, window: MainWindow, pack: Path) -> None:
+    open_pack(qtbot, window, pack)
+    alpha = by_name(window, "Alpha")
+    alpha.disk["album_track"] = "3"
+    select(window, "Alpha")
+    edit = window.inspector.rows["playlist_track"].edit
+    completer = window.inspector.rows["playlist_track"].completer
+    popup = completer.suggestions()
+    edit.setFocus()
+    qtbot.waitUntil(edit.hasFocus, timeout=5000)
+
+    def shown() -> list[str]:
+        model = completer.completionModel()
+        return [str(model.index(row, 0).data(KEY_ROLE)) for row in range(model.rowCount())]
+
+    def keys(*pressed: Any) -> None:
+        for key in pressed:  # Qt sends keys to the list while it is open.
+            target = popup if popup.isVisible() else edit
+            if isinstance(key, str):
+                QTest.keyClicks(target, key)
+            else:
+                QTest.keyClick(target, key)
+            qtbot.wait(5)
+
+    # = opens the list of every other field, with the first chosen.
+    keys("=")
+    qtbot.waitUntil(popup.isVisible, timeout=5000)
+    assert "playlist_track" not in shown() and shown()[:2] == ["name", "artist"]
+    qtbot.waitUntil(lambda: popup.currentIndex().row() == 0, timeout=5000)
+    # Letters narrow it, matching anywhere in the name.
+    keys("track")
+    qtbot.waitUntil(lambda: shown() == ["album_track"], timeout=5000)
+    keys(*[Qt.Key.Key_Backspace] * 4)  # Back to =t, which more fields have.
+    qtbot.waitUntil(lambda: len(shown()) > 1, timeout=5000)
+    assert edit.text() == "=t" and all("t" in key for key in shown())
+    # Arrows move, and Tab puts the chosen name in without moving on.
+    first = popup.currentIndex().row()
+    keys(Qt.Key.Key_Down)
+    assert popup.currentIndex().row() == first + 1
+    chosen = shown()[first + 1]
+    keys(Qt.Key.Key_Tab)
+    assert edit.text() == "=" + chosen and not popup.isVisible() and edit.hasFocus()
+
+    # Enter puts the chosen name in and applies it.
+    edit.clear()
+    keys("=album_t")
+    qtbot.waitUntil(lambda: popup.isVisible() and popup.currentIndex().isValid(), timeout=5000)
+    keys(Qt.Key.Key_Return)
+    assert alpha.value("playlist_track") == "3"
+
+    # == is a plain value, so nothing is suggested.
+    edit.clear()
+    keys("==")
+    qtbot.wait(20)
+    assert not popup.isVisible()
+
+
+def test_cells_suggest_fields_too(qtbot: Any, window: MainWindow, pack: Path) -> None:
+    open_pack(qtbot, window, pack)
+    alpha = by_name(window, "Alpha")
+    row = window.proxy.mapFromSource(window.model.index(window.model.row_of(alpha) or 0, 0)).row()
+    index = window.proxy.index(row, COLUMN_IDS["album"])
+    window.table.setCurrentIndex(index)
+    window.table.edit(index)
+    qtbot.waitUntil(lambda: isinstance(QApplication.focusWidget(), QLineEdit), timeout=5000)
+    editor = QApplication.focusWidget()
+    assert isinstance(editor, QLineEdit)
+    completer = editor.findChild(FieldCompleter)
+    assert completer is not None
+    editor.selectAll()
+    QTest.keyClicks(editor, "=yea")
+    popup = completer.popup()
+    assert popup is not None
+    qtbot.waitUntil(lambda: popup.isVisible() and popup.currentIndex().isValid(), timeout=5000)
+    QTest.keyClick(popup, Qt.Key.Key_Return)
+    qtbot.waitUntil(lambda: alpha.value("album") == "1999", timeout=5000)
+
+
+def test_the_preview_start_can_be_taken_from_the_player(
+    qtbot: Any, window: MainWindow, pack: Path
+) -> None:
+    from test_audio import Card, tone
+
+    tone(pack / "A song" / "song.ogg", 0.25, 3.0)
+    open_pack(qtbot, window, pack)
+    card = Card()
+    audio = window.inspector.audio
+    audio._stream = lambda: card  # Nothing is heard in tests.
+    select(window, "Bravo")
+    row = window.inspector.rows["preview_start_time"]
+    assert row.tool is not None and row.tool.isEnabled()
+    bravo = by_name(window, "Bravo")
+
+    # Before playing: a click on the bar says where playing will start.
+    audio._seek(1234)
+    qtbot.mouseClick(row.tool, Qt.MouseButton.LeftButton)
+    assert bravo.value("preview_start_time") == "1234"
+    assert audio.seek_bar.marker == 1234
+    assert window.undo_stack.undoText() == "Set Preview start from the player"
+
+    # Playing, then paused somewhere else: where it is now.
+    audio.toggle()
+    audio.toggle()
+    audio._seek(2500)
+    qtbot.mouseClick(row.tool, Qt.MouseButton.LeftButton)
+    assert bravo.value("preview_start_time") == "2500"
+
+    # Several songs, or one without audio: there is no one player to take it from.
+    select(window, "Bravo", "Charlie")
+    assert not row.tool.isEnabled()
+    select(window, "Charlie")
+    assert not row.tool.isEnabled()
+
+
+def test_song_length_must_match_the_audio(
+    qtbot: Any, window: MainWindow, pack: Path, answers: Answers
+) -> None:
+    from test_audio import tone
+
+    tone(pack / "A song" / "song.ogg", 0.25, 3.0)  # Bravo's audio lasts 3 seconds.
+    ini = pack / "A song" / "song.ini"
+    ini.write_bytes(ini.read_bytes() + b"song_length = 10000\r\n")
+    open_pack(qtbot, window, pack)
+    window.start_analysis()
+    qtbot.waitUntil(lambda: not window.analysing, timeout=60000)
+    bravo = by_name(window, "Bravo")
+    assert bravo.audio_seconds == pytest.approx(3.0, abs=0.01)
+    errors = bravo.errors
+    assert errors is not None and errors >= 1
+
+    # Listed in the errors window, and not fixable by Backbeat.
+    window.check_songs([bravo])
+    wait_idle(qtbot, window)
+    dialog = window._problems
+    assert dialog is not None
+    found = [row for row in dialog.rows if row.code == SONG_LENGTH]
+    assert [row.severity for row in found] == ["Error"]
+    assert "0:10.000 (10,000 ms), but the audio lasts 0:03.000" in found[0].message
+    assert fix_label(SONG_LENGTH, window.fix_choices()) == "No"
+
+    # Correcting song_length, even unsaved, clears it at once.
+    select(window, "Bravo")
+    window.inspector.apply("song_length", "3000", "Set Song length")
+    assert bravo.errors == errors - 1
+    assert SONG_LENGTH not in {row.code for row in dialog.rows}
+    window.inspector.apply("song_length", "3600", "Set Song length")  # 600 ms out: allowed.
+    assert bravo.errors == errors - 1
+
+    # The allowed difference and severity are in Settings.
+    def choose(settings: Any) -> None:
+        if isinstance(settings, SettingsDialog):
+            settings.length_tolerance.setValue(500)
+            settings.length_severity.setCurrentIndex(settings.length_severity.findData("Warning"))
+
+    warnings = bravo.warnings
+    answers.before_dialog = choose
+    window.open_settings()
+    answers.before_dialog = None
+    assert window.rules.length_tolerance_ms == 500 and window.read_rules() == window.rules
+    assert bravo.errors == errors - 1 and bravo.warnings == warnings + 1
+
+
+def test_band_difficulty_is_each_songs_own_average(
+    qtbot: Any, window: MainWindow, pack: Path
+) -> None:
+    open_pack(qtbot, window, pack)
+    alpha, bravo, charlie, delta = (
+        by_name(window, n) for n in ("Alpha", "Bravo", "Charlie", "Delta")
+    )
+    alpha.disk.update(diff_guitar="10", diff_bass="5", diff_drums="-1")  # -1: no rating.
+    bravo.disk.update(diff_guitar="4", diff_drums="5", diff_band="0")
+    for key in [k for k in delta.disk if k.startswith("diff_")]:
+        del delta.disk[key]  # Delta has no ratings at all.
+    select(window, "Alpha", "Bravo", "Charlie", "Delta")
+    row = window.inspector.rows["diff_band"]
+    assert row.tool is not None and row.tool.isEnabled()
+    qtbot.mouseClick(row.tool, Qt.MouseButton.LeftButton)
+    # Each song's own average, rounded half up: not one value for all.
+    assert alpha.value("diff_band") == "8"  # (10 + 5) / 2 = 7.5.
+    assert bravo.value("diff_band") == "5"  # (4 + 5) / 2 = 4.5.
+    assert charlie.value("diff_band") == "2"  # Only diff_guitar = 2.
+    assert delta.value("diff_band") is None
+    assert "without other difficulty ratings were left alone" in (
+        window.statusBar().currentMessage()
+    )
+    assert window.undo_stack.undoText() == "Set Band to the average difficulty (3 songs)"
+    window.undo_stack.undo()
+    assert alpha.value("diff_band") is None and bravo.value("diff_band") == "0"
+
+
+def test_song_length_can_be_set_from_the_audio(qtbot: Any, window: MainWindow, pack: Path) -> None:
+    from test_audio import tone
+
+    tone(pack / "A song" / "song.ogg", 0.25, 2.5)
+    tone(pack / "B song" / "song.ogg", 0.25, 1.0)
+    tone(pack / "B song" / "drums.ogg", 0.25, 1.25)  # The longest file counts.
+    open_pack(qtbot, window, pack)
+    select(window, "Bravo", "Alpha", "Charlie")
+    row = window.inspector.rows["song_length"]
+    assert row.tool is not None and row.tool.isEnabled()
+    qtbot.mouseClick(row.tool, Qt.MouseButton.LeftButton)
+    assert by_name(window, "Bravo").value("song_length") == "2500"
+    assert by_name(window, "Alpha").value("song_length") == "1250"
+    assert by_name(window, "Charlie").value("song_length") is None  # No audio.
+    assert "without audio that can be read were left alone" in (window.statusBar().currentMessage())
+
+
+def test_every_edit_can_be_discarded_at_once(qtbot: Any, window: MainWindow, pack: Path) -> None:
+    open_pack(qtbot, window, pack)
+    assert not window.discard_all_action.isEnabled()
+    select(window, "Alpha", "Bravo")
+    window.inspector.apply("genre", "Rock", "Set Genre")
+    select(window, "Charlie")
+    window.inspector.apply("year", "2020", "Set Year")
+    window.search.setText("Charlie")  # Songs hidden by a search are discarded too.
+    window._apply_search()
+    assert window.discard_all_action.isEnabled() and len(window.dirty_records()) == 3
+    edit_menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Edit")
+    assert window.discard_all_action in edit_menu.actions()  # type: ignore[union-attr]
+    window.discard_all_action.trigger()
+    assert window.dirty_records() == [] and not window.discard_all_action.isEnabled()
+    assert by_name(window, "Alpha").value("genre") is None
+    # It can be undone, so it does not ask first.
+    window.undo_stack.undo()
+    assert len(window.dirty_records()) == 3 and by_name(window, "Charlie").value("year") == "2020"

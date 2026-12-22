@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -20,54 +22,109 @@ BACKGROUND: Final = re.compile(r"background\d*\.(png|jpe?g|bmp|gif|webp)", re.IG
 _SONG_SECTION: Final = re.compile(r"^\s*\[\s*song\s*\]\s*$", re.IGNORECASE | re.MULTILINE)
 
 
-# An Expert track's average star power multiplier outside these is a mistake.
-MULTIPLIER_ERROR: Final = (4.0, 5.6)  # Outside: an error.
-MULTIPLIER_WARNING: Final = (4.7, 5.3)  # Outside, but not an error: a warning.
-LOW_MULTIPLIER: Final = "sp-multiplier-low"
-HIGH_MULTIPLIER: Final = "sp-multiplier-high"
+_REFERENCE: Final = re.compile(r"=\s*([A-Za-z_][A-Za-z0-9_]*)\s*")
+
+
+def referenced_key(typed: str | None) -> str | None:
+    """The field a typed value copies, such as ``album_track`` for ``=album_track``.
+
+    ``==`` starts a value that really begins with ``=``, so it is not a reference,
+    and neither is anything after ``=`` that is not a field name.
+
+    >>> referenced_key("=album_track"), referenced_key("= Album_Track ")
+    ('album_track', 'album_track')
+    >>> referenced_key("==album_track"), referenced_key("=1+2"), referenced_key("5")
+    (None, None, None)
+    """
+    match = _REFERENCE.fullmatch(typed or "")
+    return match[1].lower() if match else None
+
+
+def typed_value(typed: str | None) -> str | None:
+    """A typed value that is not a reference, with ``==`` turned back into ``=``.
+
+    >>> typed_value("==5"), typed_value("Rock")
+    ('=5', 'Rock')
+    """
+    if typed is not None and typed.startswith("=="):
+        return typed[1:]
+    return typed
 
 
 @dataclass(frozen=True, slots=True)
-class MultiplierProblem:
-    """An Expert track whose average star power multiplier is out of range."""
+class Filled:
+    """What a typed value means for each song.
 
-    severity: str  # "Error" or "Warning".
-    code: str  # LOW_MULTIPLIER or HIGH_MULTIPLIER.
-    instrument: str
-    multiplier: float
-
-    @property
-    def message(self) -> str:
-        """What is wrong, for people."""
-        low, high = MULTIPLIER_ERROR if self.severity == "Error" else MULTIPLIER_WARNING
-        side = f"below {low:.1f}x" if self.code == LOW_MULTIPLIER else f"above {high:.1f}x"
-        return f"Average star power multiplier on Expert is {self.multiplier:.3f}x, {side}"
-
-
-def multiplier_problems(
-    multipliers: dict[tuple[str, str], float | None],
-) -> list[MultiplierProblem]:
-    """Expert tracks whose average multiplier is out of range, by instrument.
-
-    >>> [p.severity for p in multiplier_problems({("Guitar", "Expert"): 3.9})]
-    ['Error']
-    >>> [p.code for p in multiplier_problems({("Bass", "Expert"): 5.4, ("Bass", "Hard"): 2.0})]
-    ['sp-multiplier-high']
-    >>> [p.message for p in multiplier_problems({("Drums", "Expert"): 4.6})]
-    ['Average star power multiplier on Expert is 4.600x, below 4.7x']
-    >>> multiplier_problems({("Drums", "Expert"): 4.8, ("Keys", "Expert"): None})
-    []
+    Attributes:
+        values: Each song that takes a value, and the value.
+        source: The field copied, for ``=key``, or ``None`` for a plain value.
+        missing: Songs left alone because they do not have that field.
     """
-    found = []
-    for (instrument, difficulty), value in multipliers.items():
-        if difficulty != "Expert" or value is None:
+
+    values: tuple[tuple[SongRecord, str | None], ...]
+    source: str | None = None
+    missing: tuple[SongRecord, ...] = ()
+
+
+def fill(records: Sequence[SongRecord], typed: str | None) -> Filled:
+    """Work out each song's value for what was typed into a field.
+
+    A plain value is the same for every song. ``=key`` copies each song's own
+    value of another field, including unsaved edits, so copies can be chained.
+    Songs without that field are left alone.
+
+    >>> a = SongRecord(Path("A/notes.chart"), {"album_track": "3"})
+    >>> b = SongRecord(Path("B/notes.chart"), {})
+    >>> found = fill([a, b], "=album_track")
+    >>> [value for _, value in found.values], len(found.missing)
+    (['3'], 1)
+    >>> [value for _, value in fill([a, b], "==3").values]
+    ['=3', '=3']
+    """
+    source = referenced_key(typed)
+    if source is None:
+        value = typed_value(typed)
+        return Filled(tuple((record, value) for record in records))
+    copied = [(record, record.value(source)) for record in records]
+    return Filled(
+        tuple((record, value) for record, value in copied if value is not None),
+        source,
+        tuple(record for record, value in copied if value is None),
+    )
+
+
+BAND_KEY: Final = "diff_band"
+
+
+def band_difficulty(record: SongRecord) -> str | None:
+    """The average of a song's other ``diff_*`` ratings, rounded, for ``diff_band``.
+
+    Ratings of -1 mean none, so they are left out, as are ones that are not
+    numbers. Unsaved edits count. Halves round up.
+
+    Returns:
+        The rating, or ``None`` if the song has no other ratings.
+
+    >>> song = SongRecord(Path("A/notes.chart"), {"diff_guitar": "4", "diff_bass": "5"})
+    >>> song.stage("diff_drums", "-1")
+    >>> band_difficulty(song)
+    '5'
+    >>> band_difficulty(SongRecord(Path("B/notes.chart"), {"diff_band": "3"})) is None
+    True
+    """
+    ratings = []
+    for key in record.keys():
+        if not key.startswith("diff_") or key == BAND_KEY:
             continue
-        code = LOW_MULTIPLIER if value < MULTIPLIER_WARNING[0] else HIGH_MULTIPLIER
-        if not MULTIPLIER_ERROR[0] <= value <= MULTIPLIER_ERROR[1]:
-            found.append(MultiplierProblem("Error", code, instrument, value))
-        elif not MULTIPLIER_WARNING[0] <= value <= MULTIPLIER_WARNING[1]:
-            found.append(MultiplierProblem("Warning", code, instrument, value))
-    return found
+        try:
+            rating = float((record.value(key) or "").strip())
+        except ValueError:
+            continue
+        if rating >= 0:
+            ratings.append(rating)
+    if not ratings:
+        return None
+    return str(math.floor(sum(ratings) / len(ratings) + 0.5))
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,9 +184,14 @@ class SongRecord:
     images: tuple[str, ...] = ()
     stats: SongStats | None = None
     analysis_error: str | None = None
-    # Mistakes found by chartography's checks, or None until the song is checked.
+    # Each mistake chartography's checks found, as its severity and code, or None until
+    # the song is checked. Severities are as reported: Settings can change them.
+    found: tuple[tuple[str, str], ...] | None = None
+    # Errors and warnings, with Settings applied and multipliers out of range counted
+    # too. None while nothing is known: see rules.Rules.count.
     errors: int | None = None
     warnings: int | None = None
+    audio_seconds: float | None = None  # How long the audio lasts, once checked.
     # Average star power multiplier by instrument and difficulty, worked out in the
     # background, or read from the cache.
     multipliers: dict[tuple[str, str], float | None] = field(default_factory=dict)
@@ -140,22 +202,6 @@ class SongRecord:
     def folder(self) -> Path:
         """The song folder."""
         return self.chart.parent
-
-    @property
-    def error_count(self) -> int | None:
-        """Errors from the check and from star power, or ``None`` if neither found any yet."""
-        return self._count("Error", self.errors)
-
-    @property
-    def warning_count(self) -> int | None:
-        """Warnings from the check and from star power, or ``None`` if not known yet."""
-        return self._count("Warning", self.warnings)
-
-    def _count(self, severity: str, checked: int | None) -> int | None:
-        found = sum(p.severity == severity for p in multiplier_problems(self.multipliers))
-        if checked is None:
-            return found or None
-        return checked + found
 
     @property
     def format(self) -> str:

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
 from backbeat.backups import Run
 from backbeat.fields import can_write
 from backbeat.jobs import PathDrawing, timestamp
+from backbeat.rules import DEFAULT, OFF, OWN_CHECKS, Rules
 
 RELEASED_WARNING: Final = (
     "Only edit charts you are preparing for release. Clone Hero and YARG treat an edited copy "
@@ -363,17 +365,41 @@ class NoWheelComboBox(QComboBox):
         event.ignore()
 
 
-class SettingsDialog(QDialog):
-    """Backbeat's settings. The Fixes page chooses how to fix each kind of mistake
-    that can be fixed, or to leave it alone."""
+class NoWheelSpinBox(QDoubleSpinBox):
+    """A number box that the scroll wheel does not change, like ``NoWheelComboBox``."""
 
-    def __init__(self, parent: QWidget | None, choices: Mapping[str, str]) -> None:
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802 - Qt's name.
+        event.ignore()
+
+
+CHECK_OPTIONS: Final = (
+    (DEFAULT, "Default"),
+    ("Error", "Error"),
+    ("Warning", "Warning"),
+    ("Info", "Info"),
+    (OFF, "Off"),
+)
+"""How serious a check that is not Bridge's is: its default, a severity, or off."""
+
+
+class SettingsDialog(QDialog):
+    """Backbeat's settings.
+
+    The Fixes page chooses how to fix each kind of mistake that can be fixed, or
+    to leave it alone. The Checks page tunes the checks that are not Bridge's:
+    the star power multiplier range, and how serious each of the others is.
+    """
+
+    def __init__(
+        self, parent: QWidget | None, choices: Mapping[str, str], rules: Rules | None = None
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.resize(760, 560)
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
         layout.addWidget(tabs)
+        self.tabs = tabs
 
         page = QWidget()
         form = QFormLayout(page)
@@ -406,6 +432,7 @@ class SettingsDialog(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setWidget(page)
         tabs.addTab(scroll, "Fixes")
+        tabs.addTab(self._checks_page(rules or Rules()), "Checks")
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -414,9 +441,96 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    def _checks_page(self, rules: Rules) -> QWidget:
+        page = QWidget()
+        form = QFormLayout(page)
+        intro = QLabel(
+            "How serious the checks that are not Bridge's are, for the ❌/⚠️ column and "
+            "Check for mistakes. Bridge's own checks always keep Bridge's severity, so "
+            "results match it. Info is listed in Check for mistakes but not in the column; "
+            "Off hides a check completely."
+        )
+        intro.setWordWrap(True)
+        form.addRow(intro)
+
+        form.addRow(QLabel("<b>Average star power multiplier on Expert</b>"))
+        self.multiplier_low = NoWheelSpinBox()
+        self.multiplier_high = NoWheelSpinBox()
+        for spin, start in (
+            (self.multiplier_low, rules.multiplier_low),
+            (self.multiplier_high, rules.multiplier_high),
+        ):
+            spin.setDecimals(2)
+            spin.setSingleStep(0.1)
+            spin.setSuffix("x")
+            spin.setRange(1.0, 10.0)
+            spin.setValue(start)
+        # The range cannot be turned inside out.
+        self.multiplier_low.valueChanged.connect(self.multiplier_high.setMinimum)
+        self.multiplier_high.valueChanged.connect(self.multiplier_low.setMaximum)
+        self.multiplier_high.setMinimum(self.multiplier_low.value())
+        self.multiplier_low.setMaximum(self.multiplier_high.value())
+        form.addRow("Flag below", self.multiplier_low)
+        form.addRow("Flag above", self.multiplier_high)
+        self.multiplier_severity = NoWheelComboBox()
+        for value, text in CHECK_OPTIONS[1:]:  # Backbeat's own: there is no other default.
+            self.multiplier_severity.addItem(text, value)
+        index = self.multiplier_severity.findData(rules.multiplier_severity)
+        self.multiplier_severity.setCurrentIndex(max(index, 0))
+        form.addRow("Flag as", self.multiplier_severity)
+
+        form.addRow(QLabel("<b>song_length against the audio</b>"))
+        self.length_tolerance = NoWheelSpinBox()
+        self.length_tolerance.setDecimals(0)
+        self.length_tolerance.setRange(0, 60000)
+        self.length_tolerance.setSingleStep(100)
+        self.length_tolerance.setSuffix(" ms")
+        self.length_tolerance.setValue(rules.length_tolerance_ms)
+        self.length_tolerance.setToolTip(
+            "How far song_length may be from how long the longest audio file lasts"
+        )
+        form.addRow("Allowed difference", self.length_tolerance)
+        self.length_severity = NoWheelComboBox()
+        for value, text in CHECK_OPTIONS[1:]:
+            self.length_severity.addItem(text, value)
+        index = self.length_severity.findData(rules.length_severity)
+        self.length_severity.setCurrentIndex(max(index, 0))
+        form.addRow("Flag as", self.length_severity)
+
+        form.addRow(QLabel("<b>chartography's own checks</b>"))
+        note = QLabel("Default is how chartography reports each one.")
+        note.setStyleSheet("color: gray")
+        form.addRow(note)
+        self.check_boxes: dict[str, QComboBox] = {}
+        for code, name in sorted(OWN_CHECKS.items(), key=lambda item: item[1]):
+            box = NoWheelComboBox()
+            for value, text in CHECK_OPTIONS:
+                box.addItem(text, value)
+            box.setCurrentIndex(max(box.findData(rules.severities.get(code, DEFAULT)), 0))
+            box.setToolTip(code)
+            label = QLabel(name)
+            label.setToolTip(code)
+            form.addRow(label, box)
+            self.check_boxes[code] = box
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        return scroll
+
     def choices(self) -> dict[str, str]:
         """The chosen way to fix each kind."""
         return {code: str(box.currentData()) for code, box in self.boxes.items()}
+
+    def rules(self) -> Rules:
+        """The chosen rules for checks that are not Bridge's."""
+        return Rules(
+            severities={code: str(box.currentData()) for code, box in self.check_boxes.items()},
+            multiplier_low=round(self.multiplier_low.value(), 2),
+            multiplier_high=round(self.multiplier_high.value(), 2),
+            multiplier_severity=str(self.multiplier_severity.currentData()),
+            length_tolerance_ms=round(self.length_tolerance.value()),
+            length_severity=str(self.length_severity.currentData()),
+        )
 
 
 class RevertDialog(QDialog):

@@ -43,6 +43,7 @@ from chartography.model import (
 from chartography.model.enums import InstrumentFamily
 from chartography.viz import render_path
 
+from backbeat.audio import length, song_audio
 from backbeat.backups import Action, Entry, digest
 from backbeat.songs import SongStats, TrackSummary
 
@@ -201,23 +202,35 @@ class Analysis:
 
     stats: SongStats | None  # None if the notes could not be read.
     error: str | None  # Why not.
-    errors: int  # Mistakes that chartography's checks call errors.
-    warnings: int
+    found: tuple[tuple[str, str], ...]  # Each mistake's severity and code, as reported.
+    audio_seconds: float | None = None  # How long the longest audio file lasts.
+
+    @property
+    def errors(self) -> int:
+        """Mistakes that chartography's checks call errors."""
+        return sum(severity == "Error" for severity, _ in self.found)
+
+    @property
+    def warnings(self) -> int:
+        """Mistakes they call warnings."""
+        return sum(severity == "Warning" for severity, _ in self.found)
 
 
 def analyse(chart: Path) -> Analysis:
     """Check a song folder for mistakes, then load the chart and summarise its tracks.
 
     The check comes first, so that a chart too damaged to load still has its
-    mistakes counted.
+    mistakes counted. Every mistake is kept, so Settings can decide how much
+    each one counts without checking again.
     """
     problems = validate_folder(chart.parent)
-    errors = sum(problem.severity is Severity.ERROR for problem in problems)
-    warnings = sum(problem.severity is Severity.WARNING for problem in problems)
+    found = tuple((problem.severity.name.title(), problem.code) for problem in problems)
+    # From the files' headers, for comparing with song_length.
+    seconds = length(song_audio(chart.parent)) or None
     try:
-        return Analysis(summarise(load(chart)), None, errors, warnings)
-    except Exception as error:  # The counts are still worth having.
-        return Analysis(None, describe(error), errors, warnings)
+        return Analysis(summarise(load(chart)), None, found, seconds)
+    except Exception as error:  # The mistakes are still worth having.
+        return Analysis(None, describe(error), found, seconds)
 
 
 def instrument_name(instrument: Instrument) -> str:
