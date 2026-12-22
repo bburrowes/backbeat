@@ -36,6 +36,13 @@ puts the PyPI version back.
   Fix problems sets it to exactly how long the audio lasts. It also renames audio that
   is not named after a part: `Song.OGG` to `song.ogg`, or to `song` if it is a song's
   only audio.
+- **Late preview**: a `preview_start_time` less than 30 seconds before the end of the
+  song is a warning, because the preview in game ends early. Songs 30 seconds long or
+  less are not flagged. The time and the severity are under Edit ▸ Settings ▸ Checks.
+- **Required fields**: choose under Edit ▸ Settings ▸ Required fields which `song.ini`
+  fields every song must have, and whether a missing or blank one is an error or a
+  warning. Any other key can be added there too. Nothing is required until you choose.
+  Each missing field is its own issue, so one can be ignored and not the others.
 - **Ignoring issues**: in Check for mistakes, right-click an issue and choose Ignore this
   issue, for one that will stay as it is. It stops counting for that song only, so a
   song whose issues are all ignored shows no ❌ or ⚠️. Ignored issues stay listed,
@@ -79,7 +86,7 @@ puts the PyPI version back.
   Originals are copied to `%LOCALAPPDATA%\Backbeat\backups\<date and time>`, which you
   can change under File. A song without `song.ini` gets one, started from the chart.
 - **Songs menu**, also on right-click:
-  - Mark explicit lyrics: staged, so you can review it. The list of slurs is part of
+  - Check explicit lyrics: staged, so you can review it. The list of slurs is part of
     chartography, so no internet connection is needed.
   - Check for mistakes: shows the problems Bridge's chart checker would find.
   - Resize images: album art to 512x512, backgrounds to 720p, 1080p or 1440p.
@@ -125,7 +132,7 @@ Burrowes, reads, checks and edits the songs. It draws on:
   checks are ports of its checks, so Backbeat's results match Bridge's, and its chart
   readers follow scan-chart's rules, which match Clone Hero's.
 - [profanity-list](https://github.com/dsojevic/profanity-list) by David Sojevic (MIT
-  licence), the list of slurs behind Mark explicit lyrics. It is included in chartography,
+  licence), the list of slurs behind Check explicit lyrics. It is included in chartography,
   masked so its words are not readable in its files, so nothing is downloaded.
 - [GuitarGame_ChartFormats](https://github.com/TheNathannator/GuitarGame_ChartFormats) by
   TheNathannator, for documenting the file formats.

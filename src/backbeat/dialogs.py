@@ -44,7 +44,8 @@ from PySide6.QtWidgets import (
 )
 
 from backbeat.backups import Run
-from backbeat.fields import can_write
+from backbeat.fields import BY_KEY, FIELDS, GROUPS, OTHER_GROUP, can_write
+from backbeat.fields import label as field_label
 from backbeat.ignores import IssueKey
 from backbeat.jobs import PathDrawing, timestamp
 from backbeat.rules import (
@@ -52,6 +53,7 @@ from backbeat.rules import (
     OFF,
     OWN_CHECKS,
     OWN_FIXES,
+    REQUIRED_SEVERITIES,
     SONG_LENGTH,
     Rules,
     default_fix,
@@ -433,7 +435,7 @@ class ExplicitDialog(QDialog):
 
     def __init__(self, parent: QWidget | None, songs: int) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Mark explicit lyrics")
+        self.setWindowTitle("Check explicit lyrics")
         layout = QVBoxLayout(self)
         text = QLabel(
             f"Sets explicit_lyrics = True for the {_plural(songs, 'selected song')} whose "
@@ -558,6 +560,7 @@ class SettingsDialog(QDialog):
         scroll.setWidget(page)
         tabs.addTab(scroll, "Fixes")
         tabs.addTab(self._checks_page(rules or Rules()), "Checks")
+        tabs.addTab(self._required_page(rules or Rules()), "Required fields")
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -622,6 +625,24 @@ class SettingsDialog(QDialog):
         self.length_severity.setCurrentIndex(max(index, 0))
         form.addRow("Flag as", self.length_severity)
 
+        form.addRow(QLabel("<b>preview_start_time near the end of the song</b>"))
+        self.preview_seconds = NoWheelSpinBox()
+        self.preview_seconds.setDecimals(0)
+        self.preview_seconds.setRange(1, 600)
+        self.preview_seconds.setSuffix(" s")
+        self.preview_seconds.setValue(rules.preview_seconds)
+        self.preview_seconds.setToolTip(
+            "The preview in game ends early if it starts closer than this to the end of the "
+            "song. Songs this long or shorter are not flagged."
+        )
+        form.addRow("Flag if less than", self.preview_seconds)
+        self.preview_severity = NoWheelComboBox()
+        for value, text in CHECK_OPTIONS[1:]:
+            self.preview_severity.addItem(text, value)
+        index = self.preview_severity.findData(rules.preview_severity)
+        self.preview_severity.setCurrentIndex(max(index, 0))
+        form.addRow("Flag as", self.preview_severity)
+
         form.addRow(QLabel("<b>chartography's own checks</b>"))
         note = QLabel("Default is how chartography reports each one.")
         note.setStyleSheet("color: gray")
@@ -642,6 +663,66 @@ class SettingsDialog(QDialog):
         scroll.setWidget(page)
         return scroll
 
+    def _required_page(self, rules: Rules) -> QWidget:
+        """Which ``song.ini`` fields must have a value, and how serious it is when not."""
+        page = QWidget()
+        form = QFormLayout(page)
+        self.required_form = form
+        intro = QLabel(
+            "Flag songs whose song.ini has no value for a field, or leaves it blank. "
+            "Values are checked as they will be saved, so staged edits count."
+        )
+        intro.setWordWrap(True)
+        form.addRow(intro)
+        self.required_boxes: dict[str, QComboBox] = {}
+        for group in GROUPS:
+            form.addRow(QLabel(f"<b>{group}</b>"))
+            for known in FIELDS:
+                if known.group == group:
+                    self._add_required_row(known.key, rules.required.get(known.key))
+        form.addRow(QLabel(f"<b>{OTHER_GROUP}</b>"))
+        others = [key for key in rules.required if key not in BY_KEY]
+        for key in sorted(others):
+            self._add_required_row(key, rules.required[key])
+        self.other_field = QLineEdit()
+        self.other_field.setPlaceholderText("Another song.ini key")
+        add = QPushButton("Add")
+        add.clicked.connect(self.add_required_field)
+        self.other_field.returnPressed.connect(self.add_required_field)
+        row = QHBoxLayout()
+        row.addWidget(self.other_field, 1)
+        row.addWidget(add)
+        self._other_row = QWidget()
+        self._other_row.setLayout(row)
+        form.addRow(self._other_row)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        return scroll
+
+    def _add_required_row(self, key: str, severity: str | None, at: int = -1) -> None:
+        box = NoWheelComboBox()
+        box.addItem("Not required", "")
+        for option in REQUIRED_SEVERITIES:
+            box.addItem(option, option)
+        box.setCurrentIndex(max(box.findData(severity or ""), 0))
+        box.setToolTip(key)
+        name = QLabel(key if key not in BY_KEY else f"{field_label(key)}  ({key})")
+        name.setToolTip(key)
+        self.required_form.insertRow(at, name, box)
+        self.required_boxes[key] = box
+
+    def add_required_field(self) -> None:
+        """Add the key typed in, as required, if it is a key and not listed yet."""
+        key = self.other_field.text().strip().lower()
+        if not can_write(key):
+            return
+        if key not in self.required_boxes:
+            # Just above the box to type in, which is the last row.
+            self._add_required_row(key, "Warning", self.required_form.rowCount() - 1)
+        self.required_boxes[key].setFocus()
+        self.other_field.clear()
+
     def choices(self) -> dict[str, str]:
         """The chosen way to fix each kind."""
         return {code: str(box.currentData()) for code, box in self.boxes.items()}
@@ -655,6 +736,13 @@ class SettingsDialog(QDialog):
             multiplier_severity=str(self.multiplier_severity.currentData()),
             length_tolerance_ms=round(self.length_tolerance.value()),
             length_severity=str(self.length_severity.currentData()),
+            preview_seconds=float(round(self.preview_seconds.value())),
+            preview_severity=str(self.preview_severity.currentData()),
+            required={
+                key: str(box.currentData())
+                for key, box in self.required_boxes.items()
+                if box.currentData()
+            },
         )
 
 

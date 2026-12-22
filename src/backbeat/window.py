@@ -99,10 +99,9 @@ from backbeat.paths import data_folder
 from backbeat.player import DEFAULT_VOLUME
 from backbeat.rules import (
     DEFAULT,
-    LENGTH_SOURCE,
     OWN_CHECKS,
     OWN_FIXES,
-    SONG_LENGTH,
+    REQUIRED_SEVERITIES,
     Rules,
     default_fix,
 )
@@ -389,7 +388,7 @@ class MainWindow(QMainWindow):
             tip="Drop every unsaved edit in every song, shown or not. Can be undone",
         )
 
-        self.explicit_action = a("Mark &explicit lyrics…", self.mark_explicit)
+        self.explicit_action = a("Check &explicit lyrics…", self.mark_explicit)
         self.resize_action = a("&Resize images…", lambda: self.change_images(None))
         self.album_action = a("Replace &album art…", lambda: self.change_images("album"))
         self.background_action = a("Replace &background…", lambda: self.change_images("background"))
@@ -1399,7 +1398,7 @@ class MainWindow(QMainWindow):
                     if record.value("explicit_lyrics") != result.value:
                         changes.append((record, "explicit_lyrics", result.value))
                         marked[result.value] = marked.get(result.value, 0) + 1
-            self.stage(changes, "Mark explicit lyrics")
+            self.stage(changes, "Check explicit lyrics")
             text = (
                 f"Checked {len(results):,} songs. Staged explicit_lyrics = True for "
                 f"{marked['True']:,} and False for {marked['False']:,}. Review them, then save."
@@ -1581,20 +1580,19 @@ class MainWindow(QMainWindow):
         ]
         if record.audio_seconds is None:  # Not checked in the background yet.
             record.audio_seconds = length(song_audio(record.folder)) or None
-        mismatch = rules.length_problem(record.value("song_length"), record.audio_seconds)
-        if mismatch is not None:
+        for own in rules.song_problems(record.value, record.audio_seconds):
             multipliers.append(
                 ProblemRow(
                     record,
                     record.title(),
-                    mismatch.severity,
-                    SONG_LENGTH,
-                    mismatch.message,
-                    LENGTH_SOURCE,
+                    own.severity,
+                    own.code,
+                    own.message,
+                    own.source,
                     # So it can be fixed, as the problems from the check are.
-                    problem=jobs.Problem(
-                        mismatch.severity, SONG_LENGTH, mismatch.message, LENGTH_SOURCE
-                    ),
+                    problem=jobs.Problem(own.severity, own.code, own.message, own.source)
+                    if own.code in OWN_FIXES
+                    else None,
                 )
             )
         if isinstance(result, BaseException):
@@ -1683,7 +1681,26 @@ class MainWindow(QMainWindow):
             length_severity=str(
                 self.settings.value("checks/length_severity", default.length_severity)
             ),
+            preview_seconds=number("checks/preview_seconds", default.preview_seconds),
+            preview_severity=str(
+                self.settings.value("checks/preview_severity", default.preview_severity)
+            ),
+            required=self._read_required(),
         )
+
+    def _read_required(self) -> dict[str, str]:
+        """The required fields from Settings, kept as JSON: ``{"album": "Error"}``."""
+        try:
+            saved = json.loads(str(self.settings.value("checks/required", "{}")))
+        except ValueError:
+            return {}
+        if not isinstance(saved, dict):
+            return {}
+        return {
+            str(key).lower(): severity
+            for key, severity in saved.items()
+            if severity in REQUIRED_SEVERITIES
+        }
 
     def save_rules(self, rules: Rules) -> None:
         """Keep the choices, and count every song's mistakes again with them."""
@@ -1694,6 +1711,9 @@ class MainWindow(QMainWindow):
         self.settings.setValue("checks/multiplier_severity", rules.multiplier_severity)
         self.settings.setValue("checks/length_tolerance", rules.length_tolerance_ms)
         self.settings.setValue("checks/length_severity", rules.length_severity)
+        self.settings.setValue("checks/preview_seconds", rules.preview_seconds)
+        self.settings.setValue("checks/preview_severity", rules.preview_severity)
+        self.settings.setValue("checks/required", json.dumps(dict(rules.required)))
         self.rules = rules
         self._recount(self.model.records)
         self.model.refresh(self.model.records)
@@ -1709,7 +1729,7 @@ class MainWindow(QMainWindow):
             counts = rules.count(
                 record.found,
                 record.multipliers,
-                record.value("song_length"),
+                record.value,
                 record.audio_seconds,
                 self.ignores.of(record.folder),
             )

@@ -15,7 +15,14 @@ from backbeat import jobs
 from backbeat.completion import KEY_ROLE, FieldCompleter
 from backbeat.dialogs import SettingsDialog, fix_label
 from backbeat.inspector import MULT_COLUMN, TRACK_COLUMNS, ArtHeader
-from backbeat.rules import HIGH_MULTIPLIER, LOW_MULTIPLIER, OFF, SONG_LENGTH
+from backbeat.rules import (
+    HIGH_MULTIPLIER,
+    LATE_PREVIEW,
+    LOW_MULTIPLIER,
+    MISSING_FIELD,
+    OFF,
+    SONG_LENGTH,
+)
 from backbeat.table import (
     COLUMN_IDS,
     COLUMNS,
@@ -1407,6 +1414,98 @@ def test_song_length_must_match_the_audio(
     answers.before_dialog = None
     assert window.rules.length_tolerance_ms == 500 and window.read_rules() == window.rules
     assert bravo.errors == errors - 1 and bravo.warnings == warnings + 1
+
+
+def test_preview_must_not_start_too_near_the_end(
+    qtbot: Any, window: MainWindow, pack: Path, answers: Answers
+) -> None:
+    open_pack(qtbot, window, pack)
+    charlie = by_name(window, "Charlie")  # No audio: the end is song_length.
+    select(window, "Charlie")
+    window.inspector.apply("song_length", "185000", "Set Song length")
+    window.inspector.apply("preview_start_time", "150000", "Set Preview")  # 35 s left.
+    before = charlie.warnings or 0
+    window.inspector.apply("preview_start_time", "170000", "Set Preview")  # 15 s left.
+    assert charlie.warnings == before + 1
+
+    # Listed in the errors window as a warning, which Backbeat cannot fix.
+    window.check_songs([charlie])
+    wait_idle(qtbot, window)
+    dialog = window._problems
+    assert dialog is not None
+    found = [row for row in dialog.rows if row.code == LATE_PREVIEW]
+    assert [row.severity for row in found] == ["Warning"]
+    assert "15.0 s before the song ends at 3:05.000" in found[0].message
+    assert fix_label(LATE_PREVIEW, window.fix_choices()) == "No"
+
+    # A song of 30 seconds or less cannot have a whole preview, so is not flagged.
+    window.inspector.apply("song_length", "30000", "Set Song length")
+    assert LATE_PREVIEW not in {row.code for row in dialog.rows}
+    window.inspector.apply("song_length", "185000", "Set Song length")
+    assert LATE_PREVIEW in {row.code for row in dialog.rows}
+
+    # How near and how serious are in Settings.
+    def choose(settings: Any) -> None:
+        if isinstance(settings, SettingsDialog):
+            settings.preview_seconds.setValue(10)
+            settings.preview_severity.setCurrentIndex(settings.preview_severity.findData("Error"))
+
+    answers.before_dialog = choose
+    window.open_settings()
+    answers.before_dialog = None
+    assert window.rules.preview_seconds == 10 and window.read_rules() == window.rules
+    assert LATE_PREVIEW not in {row.code for row in dialog.rows}  # 15 s left is enough now.
+    assert charlie.warnings == before
+
+
+def test_required_fields_are_flagged_when_missing(
+    qtbot: Any, window: MainWindow, pack: Path, answers: Answers
+) -> None:
+    open_pack(qtbot, window, pack)
+    charlie = by_name(window, "Charlie")  # Has a blank year and no album.
+    errors, warnings = charlie.errors or 0, charlie.warnings or 0
+
+    def choose(settings: Any) -> None:
+        if isinstance(settings, SettingsDialog):
+            boxes = settings.required_boxes
+            boxes["album"].setCurrentIndex(boxes["album"].findData("Error"))
+            boxes["year"].setCurrentIndex(boxes["year"].findData("Warning"))
+            settings.other_field.setText("Loading_Phrase2")  # Not a known field.
+            settings.add_required_field()
+            assert boxes["loading_phrase2"].currentData() == "Warning"
+
+    answers.before_dialog = choose
+    window.open_settings()
+    answers.before_dialog = None
+    assert window.rules.required == {
+        "album": "Error",
+        "year": "Warning",
+        "loading_phrase2": "Warning",
+    }
+    assert window.read_rules() == window.rules  # Kept in Settings.
+    assert (charlie.errors, charlie.warnings) == (errors + 1, warnings + 2)
+
+    # Listed in the errors window, one issue per field, which Backbeat cannot fix.
+    window.check_songs([charlie])
+    wait_idle(qtbot, window)
+    dialog = window._problems
+    assert dialog is not None
+    found = {row.source: row for row in dialog.rows if row.code == MISSING_FIELD}
+    assert set(found) == {"song.ini: album", "song.ini: year", "song.ini: loading_phrase2"}
+    assert found["song.ini: album"].severity == "Error"
+    assert fix_label(MISSING_FIELD, window.fix_choices()) == "No"
+    errors, warnings = charlie.errors or 0, charlie.warnings or 0
+
+    # A staged value counts at once; a blank one does not.
+    select(window, "Charlie")
+    window.inspector.apply("album", "Debut", "Set Album")
+    assert charlie.errors == errors - 1
+    window.inspector.apply("album", "  ", "Set Album")
+    assert charlie.errors == errors
+
+    # Ignoring one field leaves the others.
+    window.set_ignored([found["song.ini: year"]], True)
+    assert (charlie.errors, charlie.warnings) == (errors, warnings - 1)
 
 
 def test_band_difficulty_is_each_songs_own_average(

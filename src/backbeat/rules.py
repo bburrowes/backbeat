@@ -8,7 +8,7 @@ and Backbeat's own, so they are the person's to tune or turn off.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -42,10 +42,16 @@ LOW_MULTIPLIER: Final = "sp-multiplier-low"
 HIGH_MULTIPLIER: Final = "sp-multiplier-high"
 SONG_LENGTH: Final = "song-length-mismatch"
 LENGTH_SOURCE: Final = "song.ini"  # Where a song_length mismatch is said to be.
+LATE_PREVIEW: Final = "late-preview"
+MISSING_FIELD: Final = "missing-field"
+REQUIRED_SEVERITIES: Final = ("Error", "Warning")
+"""How a missing required field can be flagged."""
 
 Found = tuple[str, str, str, int | None]
 """A problem from the check: its severity, code, source and tick."""
-BACKBEAT_CODES: Final = frozenset({LOW_MULTIPLIER, HIGH_MULTIPLIER, SONG_LENGTH})
+BACKBEAT_CODES: Final = frozenset(
+    {LOW_MULTIPLIER, HIGH_MULTIPLIER, SONG_LENGTH, LATE_PREVIEW, MISSING_FIELD}
+)
 """Checks Backbeat makes itself. Only ``OWN_FIXES`` can be fixed."""
 
 
@@ -96,6 +102,7 @@ class LengthProblem:
     audio_seconds: float
     severity: str = "Error"
     code: str = SONG_LENGTH
+    source: str = LENGTH_SOURCE
 
     @property
     def message(self) -> str:
@@ -105,6 +112,51 @@ class LengthProblem:
             f"song_length is {_clock(self.song_length_ms / 1000)} ({self.song_length_ms:,} ms), "
             f"but the audio lasts {_clock(self.audio_seconds)} ({audio_ms:,} ms)"
         )
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewProblem:
+    """``preview_start_time`` so near the end that the preview in game is cut short."""
+
+    preview_ms: int
+    end_seconds: float  # When the song ends.
+    needed_seconds: float  # How long the preview should be able to play.
+    severity: str = "Warning"
+    code: str = LATE_PREVIEW
+    source: str = LENGTH_SOURCE
+
+    @property
+    def message(self) -> str:
+        """What is wrong, for people."""
+        left = self.end_seconds - self.preview_ms / 1000
+        return (
+            f"preview_start_time is {_clock(self.preview_ms / 1000)} ({self.preview_ms:,} ms), "
+            f"{max(left, 0.0):.1f} s before the song ends at {_clock(self.end_seconds)}, "
+            f"so the preview ends early: it needs {self.needed_seconds:g} s"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MissingField:
+    """A field the person requires that ``song.ini`` lacks, or leaves blank."""
+
+    key: str
+    severity: str = "Warning"
+    code: str = MISSING_FIELD
+
+    @property
+    def source(self) -> str:
+        """Where it is missing from. Each field is its own issue, to ignore apart."""
+        return f"{LENGTH_SOURCE}: {self.key}"
+
+    @property
+    def message(self) -> str:
+        """What is wrong, for people."""
+        return f"song.ini has no value for {self.key}, which is required"
+
+
+SongProblem = LengthProblem | PreviewProblem | MissingField
+"""A mistake Backbeat finds in a song's ``song.ini`` values."""
 
 
 OWN_CHECKS: Final = {
@@ -163,6 +215,11 @@ class Rules:
         length_tolerance_ms: How far ``song_length`` may be from the audio's
             length, in milliseconds, before it is flagged.
         length_severity: ``OFF`` or one of ``SEVERITIES``.
+        preview_seconds: How long before the end of the song
+            ``preview_start_time`` may be, at the latest, in seconds.
+        preview_severity: ``OFF`` or one of ``SEVERITIES``.
+        required: Fields that must have a value in ``song.ini``, each with how
+            to flag it when it is missing or blank: ``Error`` or ``Warning``.
 
     Example:
         >>> Rules(severities={"unknown-note": OFF}).severity("unknown-note", "Warning") is None
@@ -175,6 +232,96 @@ class Rules:
     multiplier_severity: str = "Warning"
     length_tolerance_ms: int = 1000
     length_severity: str = "Error"
+    preview_seconds: float = 30.0
+    preview_severity: str = "Warning"
+    required: Mapping[str, str] = field(default_factory=dict)
+
+    def missing_fields(self, value: Callable[[str], str | None]) -> list[MissingField]:
+        """Required fields without a value.
+
+        Args:
+            value: A song's value for a key, as it will be saved, or ``None``.
+
+        >>> rules = Rules(required={"album": "Error", "year": "Warning", "name": "Warning"})
+        >>> values = {"name": "Song", "year": " "}
+        >>> [(p.key, p.severity) for p in rules.missing_fields(values.get)]
+        [('album', 'Error'), ('year', 'Warning')]
+        """
+        return [
+            MissingField(key, severity)
+            for key, severity in self.required.items()
+            if not (value(key) or "").strip()
+        ]
+
+    def song_problems(
+        self, value: Callable[[str], str | None], audio_seconds: float | None
+    ) -> list[SongProblem]:
+        """Every mistake Backbeat finds in a song's ``song.ini`` values itself.
+
+        Args:
+            value: A song's value for a key, as it will be saved, or ``None``.
+            audio_seconds: How long its longest audio file lasts, if known.
+
+        >>> values = {"song_length": "185000", "preview_start_time": "170000"}
+        >>> [p.code for p in Rules(required={"name": "Error"}).song_problems(values.get, None)]
+        ['late-preview', 'missing-field']
+        """
+        song_length = value("song_length")
+        found: list[SongProblem] = []
+        length = self.length_problem(song_length, audio_seconds)
+        if length is not None:
+            found.append(length)
+        preview = self.preview_problem(value("preview_start_time"), song_length, audio_seconds)
+        if preview is not None:
+            found.append(preview)
+        found += self.missing_fields(value)
+        return found
+
+    def preview_problem(
+        self,
+        preview_start: str | None,
+        song_length: str | None,
+        audio_seconds: float | None,
+    ) -> PreviewProblem | None:
+        """Whether ``preview_start_time`` is too near the end of the song.
+
+        Args:
+            preview_start: The value in ``song.ini``, in milliseconds. Nothing is
+                flagged if it is missing, negative or not a number.
+            song_length: ``song_length`` in milliseconds: the end of the song if
+                how long the audio lasts is not known.
+            audio_seconds: How long the longest audio file lasts, if known.
+
+        A song too short for a whole preview is not flagged: no start would do.
+
+        >>> Rules().preview_problem("160000", None, 185.0) is None  # 25 s left.
+        False
+        >>> Rules().preview_problem("150000", None, 185.0) is None  # 35 s left.
+        True
+        >>> Rules().preview_problem("170000", "185000", None).message
+        'preview_start_time is 2:50.000 (170,000 ms), 15.0 s before the song ends at 3:05.000, so the preview ends early: it needs 30 s'
+        >>> Rules(preview_severity=OFF).preview_problem("170000", None, 185.0) is None
+        True
+        >>> Rules().preview_problem("10000", None, 30.0) is None  # Only 30 s in all.
+        True
+        """  # noqa: E501
+        if self.preview_severity == OFF or not preview_start:
+            return None
+        try:
+            start = round(float(preview_start.strip()))
+        except ValueError:
+            return None
+        end = audio_seconds
+        if not end and song_length:
+            try:
+                end = float(song_length.strip()) / 1000
+            except ValueError:
+                end = None
+        if start < 0 or not end or end <= self.preview_seconds:
+            return None
+        if end - start / 1000 >= self.preview_seconds:
+            return None
+        return PreviewProblem(start, end, self.preview_seconds, self.preview_severity)
 
     def length_problem(
         self, song_length: str | None, audio_seconds: float | None
@@ -251,7 +398,7 @@ class Rules:
         self,
         found: Iterable[Found] | None,
         multipliers: Mapping[tuple[str, str], float | None],
-        song_length: str | None = None,
+        value: Callable[[str], str | None] = lambda _key: None,
         audio_seconds: float | None = None,
         ignored: Collection[IssueKey] = frozenset(),
     ) -> tuple[int, int] | None:
@@ -261,14 +408,14 @@ class Rules:
             found: Each problem from the check, as its severity, code, source
                 and tick, or ``None`` if the song has not been checked yet.
             multipliers: The song's average star power multipliers known so far.
-            song_length: ``song_length`` as it will be saved.
+            value: The song's value for a ``song.ini`` key, as it will be saved.
             audio_seconds: How long its audio lasts, if known.
             ignored: Issues the person chose to ignore in this song, which do
                 not count: see ``ignores``.
 
         Returns:
-            The counts, or ``None`` if the song is not checked and neither its
-            multipliers nor its length are flagged.
+            The counts, or ``None`` if the song is not checked and none of
+            ``multiplier_problems`` or ``song_problems`` are flagged.
 
         >>> found = [("Warning", "unknown-note", "", 9), ("Info", "no-sections", "", None)]
         >>> Rules().count(found, {})
@@ -279,6 +426,9 @@ class Rules:
         (0, 1)
         >>> Rules().count(None, {}) is None
         True
+        >>> rules = Rules(required={"album": "Error"})
+        >>> rules.count(None, {}, {}.get), rules.count(None, {}, {"album": "X"}.get)
+        ((1, 0), None)
         """
         severities = [
             self.severity(code, severity)
@@ -290,9 +440,11 @@ class Rules:
             for p in self.multiplier_problems(multipliers)
             if (p.code, p.instrument, None) not in ignored
         ]
-        length = self.length_problem(song_length, audio_seconds)
-        if length is not None and (SONG_LENGTH, LENGTH_SOURCE, None) not in ignored:
-            severities.append(length.severity)
+        severities += [
+            p.severity
+            for p in self.song_problems(value, audio_seconds)
+            if (p.code, p.source, None) not in ignored
+        ]
         if found is None and not severities:
             return None
         return severities.count("Error"), severities.count("Warning")

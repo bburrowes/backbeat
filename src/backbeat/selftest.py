@@ -67,7 +67,7 @@ def _report(
         app_icon=APP_ICON.is_file() and not app_icon().isNull(),
         difficulty_icon=icon_pixmap("5-Fret Guitar", "5", 30) is not None,
     )
-    # The list of slurs for Mark explicit lyrics must be included, so that nothing is
+    # The list of slurs for Check explicit lyrics must be included, so that nothing is
     # downloaded. chartography before 0.1.1 downloaded it: that is reported, not done.
     from chartography.analysis import profanity
 
