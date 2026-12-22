@@ -118,6 +118,7 @@ ANALYSIS_COLUMNS = {"instruments", "notes", "nps", "length", "problems"}
 FIXED_COLUMNS = ("problems", "art")  # Their width never changes.
 COLUMN_LAYOUT = "window/column_layout"  # Where the columns' layout is saved.
 APP_ICON = Path(__file__).parent / "icons" / "backbeat.png"
+CREATOR = "Bryan \"python\" Burrowes"
 CREDITS = "Bass drum icon by Magnific."
 
 
@@ -440,6 +441,7 @@ class MainWindow(QMainWindow):
         box.setText("<b>Backbeat</b>")
         box.setInformativeText(
             "View and bulk edit Clone Hero charts.\n\n"
+            f"Created by {CREATOR}.\n\n"
             "Uses chartography to read, check and edit songs.\n\n"
             f"{CREDITS}"
         )

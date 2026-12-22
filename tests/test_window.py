@@ -1071,6 +1071,7 @@ def test_the_icon_and_its_credit(window: MainWindow) -> None:
     assert not window.windowIcon().isNull()
     box = window.about_box()
     assert "Magnific" in box.informativeText()
+    assert "Created by Bryan \"python\" Burrowes." in box.informativeText()
     assert not box.iconPixmap().isNull()
     help_menu = [a.menu() for a in window.menuBar().actions() if a.text() == "&Help"]
     assert help_menu and window.about_action in help_menu[0].actions()  # type: ignore[union-attr]
