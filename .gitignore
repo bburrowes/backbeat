@@ -8,3 +8,13 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Tool caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Per-user settings, with paths on one computer. Backbeat itself keeps its settings
+# in the Windows registry (or ~/.config elsewhere); a settings.ini here comes from
+# running it with a QSettings file of your own.
+settings.ini
