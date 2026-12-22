@@ -19,7 +19,7 @@ Backbeat is a feature-rich chart library manager, allowing users to:
 
 
 - View detailed statistics about a chart, and even calculate optimal star power pathing.
-<img width="945" height="1058" alt="image" src="https://github.com/user-attachments/assets/6c3addd4-1d99-4148-a7de-cc73830351c5" />
+<img width="943" height="1058" alt="image" src="https://github.com/user-attachments/assets/98a1c262-0f2b-4b5b-abb8-951a15bca5a2" />
 <img width="1419" height="1091" alt="image" src="https://github.com/user-attachments/assets/0b56d30e-a5b2-4269-81d8-2cf89d9fb4f2" />
 
 ## Run
