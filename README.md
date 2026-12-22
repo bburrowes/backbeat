@@ -1,7 +1,8 @@
 # Backbeat
 
 View and bulk edit Clone Hero charts (`.chart` and `.mid`) and their `song.ini` files.
-It uses [chartography](../chartography) to read, check and edit songs.
+It uses [chartography](https://pypi.org/project/chartography/) to read, check and edit
+songs.
 
 ## Run
 
@@ -10,8 +11,9 @@ uv run backbeat                 # opens the last folder used
 uv run backbeat "D:/My pack"    # or a folder of your choice
 ```
 
-uv installs chartography from `../chartography`, as an editable install, so there is no
-separate build step.
+uv installs chartography from PyPI (`chartography[viz]>=0.1.0`). To try changes to a local
+copy of chartography first, run `uv pip install -e ../chartography`; the next `uv sync`
+puts the PyPI version back.
 
 ## Use
 
