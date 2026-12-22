@@ -20,6 +20,56 @@ BACKGROUND: Final = re.compile(r"background\d*\.(png|jpe?g|bmp|gif|webp)", re.IG
 _SONG_SECTION: Final = re.compile(r"^\s*\[\s*song\s*\]\s*$", re.IGNORECASE | re.MULTILINE)
 
 
+# An Expert track's average star power multiplier outside these is a mistake.
+MULTIPLIER_ERROR: Final = (4.0, 5.6)  # Outside: an error.
+MULTIPLIER_WARNING: Final = (4.7, 5.3)  # Outside, but not an error: a warning.
+LOW_MULTIPLIER: Final = "sp-multiplier-low"
+HIGH_MULTIPLIER: Final = "sp-multiplier-high"
+
+
+@dataclass(frozen=True, slots=True)
+class MultiplierProblem:
+    """An Expert track whose average star power multiplier is out of range."""
+
+    severity: str  # "Error" or "Warning".
+    code: str  # LOW_MULTIPLIER or HIGH_MULTIPLIER.
+    instrument: str
+    multiplier: float
+
+    @property
+    def message(self) -> str:
+        """What is wrong, for people."""
+        low, high = MULTIPLIER_ERROR if self.severity == "Error" else MULTIPLIER_WARNING
+        side = f"below {low:.1f}x" if self.code == LOW_MULTIPLIER else f"above {high:.1f}x"
+        return f"Average star power multiplier on Expert is {self.multiplier:.3f}x, {side}"
+
+
+def multiplier_problems(
+    multipliers: dict[tuple[str, str], float | None],
+) -> list[MultiplierProblem]:
+    """Expert tracks whose average multiplier is out of range, by instrument.
+
+    >>> [p.severity for p in multiplier_problems({("Guitar", "Expert"): 3.9})]
+    ['Error']
+    >>> [p.code for p in multiplier_problems({("Bass", "Expert"): 5.4, ("Bass", "Hard"): 2.0})]
+    ['sp-multiplier-high']
+    >>> [p.message for p in multiplier_problems({("Drums", "Expert"): 4.6})]
+    ['Average star power multiplier on Expert is 4.600x, below 4.7x']
+    >>> multiplier_problems({("Drums", "Expert"): 4.8, ("Keys", "Expert"): None})
+    []
+    """
+    found = []
+    for (instrument, difficulty), value in multipliers.items():
+        if difficulty != "Expert" or value is None:
+            continue
+        code = LOW_MULTIPLIER if value < MULTIPLIER_WARNING[0] else HIGH_MULTIPLIER
+        if not MULTIPLIER_ERROR[0] <= value <= MULTIPLIER_ERROR[1]:
+            found.append(MultiplierProblem("Error", code, instrument, value))
+        elif not MULTIPLIER_WARNING[0] <= value <= MULTIPLIER_WARNING[1]:
+            found.append(MultiplierProblem("Warning", code, instrument, value))
+    return found
+
+
 @dataclass(frozen=True, slots=True)
 class TrackSummary:
     """Note statistics for one instrument and difficulty."""
@@ -31,7 +81,6 @@ class TrackSummary:
     average_nps: float
     star_power: int
     solos: int
-    star_power_multiplier: float | None = None  # Average, on the best path.
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +113,8 @@ class SongRecord:
         images: Album art and background file names.
         stats: Filled in by analysis.
         analysis_error: Why analysis failed.
+        errors: Errors found by chartography's checks, once checked.
+        warnings: Warnings found by them.
     """
 
     chart: Path
@@ -76,11 +127,35 @@ class SongRecord:
     images: tuple[str, ...] = ()
     stats: SongStats | None = None
     analysis_error: str | None = None
+    # Mistakes found by chartography's checks, or None until the song is checked.
+    errors: int | None = None
+    warnings: int | None = None
+    # Average star power multiplier by instrument and difficulty, worked out in the
+    # background, or read from the cache.
+    multipliers: dict[tuple[str, str], float | None] = field(default_factory=dict)
+    multipliers_done: bool = False  # Whether every track's multiplier is known.
+    drawing: set[tuple[str, str]] = field(default_factory=set)  # Paths being drawn.
 
     @property
     def folder(self) -> Path:
         """The song folder."""
         return self.chart.parent
+
+    @property
+    def error_count(self) -> int | None:
+        """Errors from the check and from star power, or ``None`` if neither found any yet."""
+        return self._count("Error", self.errors)
+
+    @property
+    def warning_count(self) -> int | None:
+        """Warnings from the check and from star power, or ``None`` if not known yet."""
+        return self._count("Warning", self.warnings)
+
+    def _count(self, severity: str, checked: int | None) -> int | None:
+        found = sum(p.severity == severity for p in multiplier_problems(self.multipliers))
+        if checked is None:
+            return found or None
+        return checked + found
 
     @property
     def format(self) -> str:

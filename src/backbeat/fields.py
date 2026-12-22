@@ -103,6 +103,51 @@ def strip_tags(text: str) -> str:
     return _TAG.sub("", text)
 
 
+_RICH_TAG: Final = re.compile(r"<(/?)([a-zA-Z]+)(?:\s*=\s*([^<>]*))?>")
+_SIMPLE: Final = frozenset({"b", "i", "u", "s"})
+_COLOUR: Final = re.compile(r"#[0-9a-fA-F]{3,8}|[a-zA-Z]+")
+
+
+def _html_escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def rich_html(text: str) -> str:
+    """Turn the rich text tags games show into HTML that Qt can draw.
+
+    ``<color=…>``, ``<b>``, ``<i>``, ``<u>`` and ``<s>`` are kept. Other tags,
+    such as ``<size>``, are left out, because they would not fit the place the
+    text is shown. Everything else is escaped, so it shows as written.
+
+    >>> rich_html("<color=#6ff536><b>python</b></color> & co")
+    '<span style="color:#6ff536"><b>python</b></span> &amp; co'
+    >>> rich_html("<size=20>Big</size> <3")
+    'Big &lt;3'
+    """
+    parts = []
+    last = 0
+    for match in _RICH_TAG.finditer(text):
+        parts.append(_html_escape(text[last : match.start()]))
+        last = match.end()
+        closing, name, value = match[1], match[2].lower(), (match[3] or "").strip(" \"'")
+        if name in _SIMPLE:
+            parts.append(f"<{closing}{name}>")
+        elif name == "color":
+            if closing:
+                parts.append("</span>")
+            elif _COLOUR.fullmatch(value):
+                parts.append(f'<span style="color:{value}">')
+            else:
+                parts.append("<span>")  # A colour that cannot be read: keep the nesting.
+    parts.append(_html_escape(text[last:]))
+    return "".join(parts)
+
+
+def has_tags(text: str) -> bool:
+    """Whether text has rich text tags in it."""
+    return _RICH_TAG.search(text) is not None
+
+
 def can_write(key: str) -> bool:
     """Whether chartography can write this key back to ``song.ini``."""
     return KEY.fullmatch(key) is not None

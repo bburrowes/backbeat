@@ -12,11 +12,17 @@ def main() -> int:
     multiprocessing.freeze_support()
     from PySide6.QtWidgets import QApplication
 
-    from backbeat.window import MainWindow
+    from backbeat.window import MainWindow, app_icon
 
+    if sys.platform == "win32":
+        import ctypes
+
+        # Without its own ID, the taskbar groups Backbeat with Python and shows Python's icon.
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Backbeat.Backbeat")
     app = QApplication(sys.argv)
     app.setApplicationName("Backbeat")
     app.setOrganizationName("Backbeat")
+    app.setWindowIcon(app_icon())
     window = MainWindow()
     window.show()
     arguments = [argument for argument in sys.argv[1:] if not argument.startswith("-")]

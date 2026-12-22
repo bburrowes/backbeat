@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
-from chartography.edit import FileEdit, edit_ini, replace_image, resize_images
+from chartography.edit import (
+    CHOICES,
+    SAFE,
+    FileEdit,
+    default_choice,
+    edit_ini,
+    replace_image,
+    resize_images,
+)
 from chartography.library import scan
 from PySide6.QtCore import (
     QByteArray,
@@ -30,6 +41,7 @@ from PySide6.QtGui import (
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
+    QIcon,
     QKeySequence,
     QUndoCommand,
     QUndoStack,
@@ -54,33 +66,79 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from backbeat import jobs
+from backbeat import backups, jobs
+from backbeat.audio import SYSTEM_DEFAULT, StreamFactory, output_devices, sound_card
+from backbeat.backups import Entry
+from backbeat.cache import MultiplierCache
 from backbeat.dialogs import (
+    RELEASED_WARNING,
     AddFieldDialog,
     ExplicitDialog,
     ImageDialog,
+    LyricsDialog,
+    PathDialog,
     ProblemRow,
     ProblemsDialog,
+    RevertDialog,
     ReviewDialog,
     ReviewItem,
+    SettingsDialog,
     confirm_irreversible,
     files_summary,
 )
 from backbeat.fields import label
 from backbeat.inspector import Change, Inspector
-from backbeat.songs import SongRecord, read_record
-from backbeat.table import COLUMNS, RECORD_ROLE, THUMB, SongModel, SongProxy, Thumbnails
+from backbeat.player import DEFAULT_VOLUME
+from backbeat.songs import (
+    HIGH_MULTIPLIER,
+    LOW_MULTIPLIER,
+    SongRecord,
+    multiplier_problems,
+    read_record,
+)
+from backbeat.stats_window import StatsDialog
+from backbeat.table import (
+    COLUMN_IDS,
+    COLUMNS,
+    MULTIPLIER_COLUMNS,
+    RECORD_ROLE,
+    THUMB,
+    RichTextDelegate,
+    SongModel,
+    SongProxy,
+    Thumbnails,
+    column_name,
+)
 from backbeat.theme import apply_theme
 from backbeat.workers import Worker
 
-ANALYSIS_COLUMNS = {"instruments", "notes", "nps", "length"}
+ANALYSIS_COLUMNS = {"instruments", "notes", "nps", "length", "problems"}
+FIXED_COLUMNS = ("problems", "art")  # Their width never changes.
+COLUMN_LAYOUT = "window/column_layout"  # Where the columns' layout is saved.
+APP_ICON = Path(__file__).parent / "icons" / "backbeat.png"
+CREDITS = "Bass drum icon by Magnific."
+
+
+def app_icon() -> QIcon:
+    """Backbeat's icon, for its windows and the taskbar."""
+    return QIcon(str(APP_ICON))
+
+
+def data_folder() -> Path:
+    """Where Backbeat keeps its own files."""
+    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"], "Backbeat")
+    return Path.home() / ".local" / "share" / "backbeat"
 
 
 def default_backup_folder() -> Path:
     """Where originals are copied before they are changed."""
-    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
-        return Path(os.environ["LOCALAPPDATA"], "Backbeat", "backups")
-    return Path.home() / ".local" / "share" / "backbeat" / "backups"
+    return data_folder() / "backups"
+
+
+def multiplier_workers() -> int:
+    """Processes for working out multipliers: half the computer, so it stays usable."""
+    return max(1, (os.cpu_count() or 2) // 2)
 
 
 class StageCommand(QUndoCommand):
@@ -109,12 +167,28 @@ class MainWindow(QMainWindow):
 
     def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
+        self.setWindowIcon(app_icon())
         self.settings = settings or QSettings("Backbeat", "Backbeat")
         self.root: Path | None = None
         self.auto_analyse = True
         self._task: Worker | None = None
         self._analysis: Worker | None = None
         self._problems: ProblemsDialog | None = None
+        self._checked: set[int] = set()  # Songs the errors window checked, by id.
+        self._backup_folders: set[Path] = set()  # Given out, so none is given twice.
+        # One process, kept for later requests, so each one does not wait for it to start.
+        self._multiplier_pool: ProcessPoolExecutor | None = None
+        self._multiplier_workers: list[Worker] = []  # Drawing paths.
+        # Every song's multipliers, worked out in the background after a scan.
+        self._multipliers: Worker | None = None
+        self._multiplier_feed: jobs.Feed[Path] | None = None
+        self._multiplier_records: dict[Path, SongRecord] = {}
+        self._multiplier_settings: dict[Path, dict[str, str]] = {}  # song.ini, by chart.
+        self._multiplier_count = self._multiplier_total = 0
+        self._lyric_workers: list[Worker] = []
+        self._lyrics_dialogs: list[LyricsDialog] = []  # Kept, so they are not deleted.
+        self._path_dialogs: list[PathDialog] = []
+        self._stats_dialogs: list[StatsDialog] = []
         self.undo_stack = QUndoStack(self)
         self.undo_stack.cleanChanged.connect(lambda _clean: self.update_status())
 
@@ -127,9 +201,19 @@ class MainWindow(QMainWindow):
         self.proxy.setSourceModel(self.model)
 
         self._build_list()
-        self.inspector = Inspector()
+        self.inspector = Inspector(audio_stream=self.audio_stream)
+        self.inspector.audio.set_volume(
+            int(str(self.settings.value("audio/volume", DEFAULT_VOLUME)))
+        )
+        self.inspector.audio.volume_changed.connect(
+            lambda percent: self.settings.setValue("audio/volume", percent)
+        )
         self.inspector.stage_requested.connect(self.stage)
         self.inspector.add_field_requested.connect(self.add_field)
+        self.inspector.path_requested.connect(self.draw_path)
+        self.inspector.lyrics_requested.connect(self.show_lyrics)
+        self.inspector.stats_requested.connect(self.show_stats)
+        self.inspector.errors_requested.connect(lambda record: self.check_songs([record]))
         self.inspector.setMinimumWidth(320)
 
         self.splitter = QSplitter()
@@ -168,6 +252,7 @@ class MainWindow(QMainWindow):
 
         table = QTableView()
         table.setModel(self.proxy)
+        table.setItemDelegate(RichTextDelegate(table))  # Colours and italics in metadata.
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         table.setEditTriggers(
@@ -189,9 +274,14 @@ class MainWindow(QMainWindow):
         for number, column in enumerate(COLUMNS):
             header.resizeSection(number, column.width)
             header.setSectionHidden(number, not column.visible)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        for fixed in FIXED_COLUMNS:
+            header.setSectionResizeMode(COLUMN_IDS[fixed], QHeaderView.ResizeMode.Fixed)
         header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         table.setSortingEnabled(True)
+        # A third click on a column goes back to folder order: ascending, descending, none.
+        self._sort_before: tuple[int, Qt.SortOrder] = (-1, Qt.SortOrder.AscendingOrder)
+        header.sectionPressed.connect(self._remember_sort)
+        header.sectionClicked.connect(self._cycle_sort)
         table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         table.customContextMenuRequested.connect(self._song_menu)
         self._selection_timer = QTimer(self, singleShot=True, interval=40)
@@ -207,6 +297,20 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.status_label, 1)
         self.analysis_label = QLabel()
         bar.addPermanentWidget(self.analysis_label)
+        # Checking every song for mistakes and reading its notes, after a scan.
+        self.analysis_progress = QProgressBar()
+        self.analysis_progress.setMaximumWidth(180)
+        self.analysis_progress.setTextVisible(False)
+        self.analysis_progress.hide()
+        bar.addPermanentWidget(self.analysis_progress)
+        # Working out every song's average star power multipliers, after a scan.
+        self.multiplier_label = QLabel()
+        bar.addPermanentWidget(self.multiplier_label)
+        self.multiplier_progress = QProgressBar()
+        self.multiplier_progress.setMaximumWidth(180)
+        self.multiplier_progress.setTextVisible(False)
+        self.multiplier_progress.hide()
+        bar.addPermanentWidget(self.multiplier_progress)
         self.task_label = QLabel()
         self.progress = QProgressBar()
         self.progress.setMaximumWidth(180)
@@ -242,8 +346,16 @@ class MainWindow(QMainWindow):
             "&Save…", self.save, QKeySequence.StandardKey.Save, "Review and save staged edits"
         )
         self.backup_action = a("Choose backup folder…", self.choose_backup_folder)
+        self.revert_action = a(
+            "&Revert changes…", self.revert_changes, tip="Undo an earlier save, fix or image change"
+        )
+        self.settings_action = a(
+            "Se&ttings…", self.open_settings, QKeySequence.StandardKey.Preferences
+        )
         self.open_backups_action = a("Open backup folder", self.open_backup_folder)
         self.quit_action = a("&Quit", self.close, QKeySequence.StandardKey.Quit)
+        self.about_action = a("&About Backbeat", self.show_about)
+        self.folder_order_action = a("Sort by &folder order", self.clear_sort)
 
         self.undo_action = self.undo_stack.createUndoAction(self, "&Undo")
         self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
@@ -275,6 +387,7 @@ class MainWindow(QMainWindow):
         file = bar.addMenu("&File")
         file.addActions([self.open_action, self.rescan_action, self.save_action])
         file.addSeparator()
+        file.addAction(self.revert_action)
         file.addActions([self.backup_action, self.open_backups_action])
         file.addSeparator()
         file.addAction(self.quit_action)
@@ -284,12 +397,49 @@ class MainWindow(QMainWindow):
         edit.addActions([self.select_all_action, self.select_none_action, self.find_action])
         edit.addSeparator()
         edit.addActions([self.add_field_action, self.discard_action])
+        edit.addSeparator()
+        edit.addAction(self.settings_action)
         songs = bar.addMenu("&Songs")
         self._add_song_actions(songs)
         view = bar.addMenu("&View")
         view.addAction(self.dark_action)
+        view.addAction(self.folder_order_action)
         self.columns_menu = view.addMenu("&Columns")
+        self.audio_menu = view.addMenu("&Audio output")
+        self.audio_menu.aboutToShow.connect(self._fill_audio_menu)
         self.columns_menu.aboutToShow.connect(lambda: self._fill_columns(self.columns_menu))
+        help_menu = bar.addMenu("&Help")
+        help_menu.addAction(self.about_action)
+
+    def _remember_sort(self, _section: int) -> None:
+        # Pressed comes before Qt flips the order, so this is the sort before the click.
+        self._sort_before = (self.proxy.sortColumn(), self.proxy.sortOrder())
+
+    def _cycle_sort(self, section: int) -> None:
+        if self._sort_before == (section, Qt.SortOrder.DescendingOrder):
+            self.clear_sort()
+
+    def clear_sort(self) -> None:
+        """Go back to folder order, the order the songs were found in."""
+        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        self.proxy.sort(-1)
+
+    def about_box(self) -> QMessageBox:
+        """The About window, with credits."""
+        box = QMessageBox(self)
+        box.setWindowTitle("About Backbeat")
+        box.setIconPixmap(app_icon().pixmap(64, 64))
+        box.setText("<b>Backbeat</b>")
+        box.setInformativeText(
+            "View and bulk edit Clone Hero charts.\n\n"
+            "Uses chartography to read, check and edit songs.\n\n"
+            f"{CREDITS}"
+        )
+        return box
+
+    def show_about(self) -> None:
+        """Show the About window."""
+        self.about_box().exec()
 
     def _add_song_actions(self, menu: QMenu) -> None:
         menu.addActions([self.explicit_action, self.check_action])
@@ -308,11 +458,55 @@ class MainWindow(QMainWindow):
         self._fill_columns(menu)
         menu.exec(self.table.horizontalHeader().mapToGlobal(point))
 
+    # --- Audio output
+
+    @property
+    def audio_device(self) -> str:
+        """The name of the sound card chosen for playing songs, or "" for Windows' own."""
+        return str(self.settings.value("audio/device", ""))
+
+    def audio_stream(self) -> StreamFactory:
+        """Streams on the chosen sound card. Chosen by name, as numbers change."""
+        chosen = self.audio_device
+        if chosen:
+            try:
+                for number, name in output_devices():
+                    if name == chosen:
+                        return sound_card(number)
+            except Exception:  # No sound system at all: the player says so when it plays.
+                pass
+        return sound_card()
+
+    def set_audio_device(self, name: str) -> None:
+        """Play songs on this sound card from now on, or on Windows' own if ""."""
+        self.settings.setValue("audio/device", name)
+        self.inspector.audio.stop()  # The next play opens the new one.
+
+    def _fill_audio_menu(self) -> None:
+        menu = self.audio_menu
+        menu.clear()
+        chosen = self.audio_device
+        try:
+            devices = [name for _, name in output_devices() if name != SYSTEM_DEFAULT]
+        except Exception as error:  # No sound system, or it failed to start.
+            menu.addAction(f"No sound cards: {error}").setEnabled(False)
+            return
+        system = menu.addAction("Windows default")
+        system.setCheckable(True)
+        system.setChecked(not chosen or chosen not in devices)
+        system.triggered.connect(lambda: self.set_audio_device(""))
+        menu.addSeparator()
+        for name in devices:
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(name == chosen)
+            action.triggered.connect(lambda _checked=False, n=name: self.set_audio_device(n))
+
     def _fill_columns(self, menu: QMenu) -> None:
         menu.clear()
         header = self.table.horizontalHeader()
         for number, column in enumerate(COLUMNS):
-            action = menu.addAction(column.title or "Album art")
+            action = menu.addAction(column_name(column))
             action.setCheckable(True)
             action.setChecked(not header.isSectionHidden(number))
             action.toggled.connect(lambda on, n=number: header.setSectionHidden(n, not on))
@@ -326,18 +520,61 @@ class MainWindow(QMainWindow):
         splitter = self.settings.value("window/splitter")
         if isinstance(splitter, QByteArray):
             self.splitter.restoreState(splitter)
-        header = self.settings.value("window/columns")
-        if isinstance(header, QByteArray):
-            self.table.horizontalHeader().restoreState(header)
-            self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        # Qt's own header state stores columns by position, so it goes wrong when
+        # columns are added or removed. It is replaced by COLUMN_LAYOUT.
+        self.settings.remove("window/columns")
+        self._restore_columns()
         self.dark_action.setChecked(bool(self.settings.value("view/dark", True, type=bool)))
         self.set_dark(self.dark_action.isChecked())
 
     def _remember(self) -> None:
         self.settings.setValue("window/geometry", self.saveGeometry())
         self.settings.setValue("window/splitter", self.splitter.saveState())
-        self.settings.setValue("window/columns", self.table.horizontalHeader().saveState())
+        self.settings.setValue(COLUMN_LAYOUT, json.dumps(self._column_layout()))
         self.settings.sync()
+
+    def _column_layout(self) -> list[dict[str, Any]]:
+        """Each column's place, width and visibility, by its name."""
+        header = self.table.horizontalHeader()
+        return [
+            {
+                "id": column.id,
+                "position": header.visualIndex(number),
+                "width": header.sectionSize(number),
+                "hidden": header.isSectionHidden(number),
+            }
+            for number, column in enumerate(COLUMNS)
+        ]
+
+    def _restore_columns(self) -> None:
+        """Put columns back as they were, matched by name.
+
+        Columns that are new since then keep their usual place, width and
+        visibility, and columns that no longer exist are ignored.
+        """
+        try:
+            saved = json.loads(str(self.settings.value(COLUMN_LAYOUT, "[]")))
+            by_id = {item["id"]: item for item in saved if isinstance(item, dict)}
+        except (ValueError, TypeError, KeyError):
+            return
+        header = self.table.horizontalHeader()
+        for number, column in enumerate(COLUMNS):
+            item = by_id.get(column.id)
+            if item is None:
+                continue
+            header.setSectionHidden(number, bool(item.get("hidden", not column.visible)))
+            width = item.get("width")
+            if column.id not in FIXED_COLUMNS and isinstance(width, int) and width >= 20:
+                header.resizeSection(number, width)
+
+        def place(number: int) -> float:
+            item = by_id.get(COLUMNS[number].id)
+            position = item.get("position") if item else None
+            # A new column goes just before the one that follows it by default.
+            return float(position) if isinstance(position, int) else number - 0.5
+
+        for visual, number in enumerate(sorted(range(len(COLUMNS)), key=place)):
+            header.moveSection(header.visualIndex(number), visual)
 
     def set_dark(self, dark: bool) -> None:
         """Use dark or light colours."""
@@ -353,8 +590,17 @@ class MainWindow(QMainWindow):
         return Path(str(value)) if value else default_backup_folder()
 
     def new_backup_folder(self) -> Path:
-        """A new folder for the originals of one save."""
-        return self.backup_folder / datetime.now().strftime("%Y-%m-%d %H-%M-%S")
+        """A new folder for the originals of one save, never one used before.
+
+        Two saves in the same second, such as a fix and a quick revert, must not
+        share one: the second would keep the first's copies instead of its own.
+        """
+        name = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
+        folder, number = self.backup_folder / name, 2
+        while folder.exists() or folder in self._backup_folders:
+            folder, number = self.backup_folder / f"{name} ({number})", number + 1
+        self._backup_folders.add(folder)  # Not made until something is saved in it.
+        return folder
 
     def choose_backup_folder(self) -> None:
         """Ask where backups go."""
@@ -433,7 +679,10 @@ class MainWindow(QMainWindow):
             self.table.scrollTo(first)
 
     def _selection_changed(self) -> None:
-        self.inspector.set_records(self.selected_records())
+        records = self.selected_records()
+        self.inspector.set_records(records)
+        if self._multiplier_feed is not None:  # The selected songs' multipliers come first.
+            self._multiplier_feed.promote(r.chart for r in records if not r.multipliers_done)
         self.update_status()
 
     def _apply_search(self) -> None:
@@ -583,13 +832,289 @@ class MainWindow(QMainWindow):
 
     def stop_all(self) -> None:
         """Stop every background job and wait for it."""
-        for worker in (self._task, self._analysis):
+        workers = (
+            self._task,
+            self._analysis,
+            self._multipliers,
+            *self._multiplier_workers,
+            *self._lyric_workers,
+        )
+        for worker in workers:
             if worker is not None:
                 worker.cancel()
                 worker.wait()
         self._task = None
         self._analysis = None
+        self._multipliers = None
+        self._multiplier_feed = None
+        self.multiplier_label.setText("")
+        self.multiplier_progress.hide()
+        self._multiplier_workers = []
+        self._lyric_workers = []
+        if self._multiplier_pool is not None:
+            self._multiplier_pool.shutdown(cancel_futures=True)
+            self._multiplier_pool = None
         self.analysis_label.setText("")
+        self.analysis_progress.hide()
+
+    @property
+    def calculating(self) -> bool:
+        """Whether a star power multiplier is being worked out."""
+        return bool(self._multiplier_workers)
+
+    def show_lyrics(self, record: SongRecord) -> None:
+        """Show a song's lyrics in a window of their own, one line for each phrase."""
+        found: list[list[str] | str] = []
+
+        def work() -> Iterator[list[str] | str]:
+            try:
+                yield jobs.lyric_lines(record.chart)
+            except Exception as error:  # Shown in the window instead.
+                yield jobs.describe(error)
+
+        def finished() -> None:
+            if worker in self._lyric_workers:
+                self._lyric_workers.remove(worker)
+            if worker.cancelled:  # Another folder was opened, or the window closed.
+                return
+            result = found[0] if found else "The lyrics could not be read."
+            dialog = LyricsDialog(self, record.title(), result)
+            self._lyrics_dialogs.append(dialog)
+            dialog.finished.connect(lambda _code: self._lyrics_dialogs.remove(dialog))
+            dialog.show()
+
+        worker = Worker(work)
+        worker.results.connect(found.extend)
+        worker.finished.connect(finished)
+        self._lyric_workers.append(worker)
+        worker.start()
+
+    def show_stats(self, record: SongRecord) -> None:
+        """Show every statistic of a song in a window of its own.
+
+        The whole chart is read in another process, so the window stays responsive.
+        """
+        pool = self._star_power_pool()
+        found: list[jobs.SongDetails | str] = []
+
+        def work() -> Iterator[jobs.SongDetails | str]:
+            try:
+                yield pool.submit(jobs.song_details, record.chart).result()
+            except Exception as error:  # Shown in the window instead.
+                yield jobs.describe(error)
+
+        def finished() -> None:
+            if worker in self._lyric_workers:
+                self._lyric_workers.remove(worker)
+            if worker.cancelled:  # Another folder was opened, or the window closed.
+                return
+            result = found[0] if found else "The song could not be read."
+            dialog = StatsDialog(self, record.title(), result, record.multipliers)
+            self._stats_dialogs.append(dialog)
+            dialog.finished.connect(lambda _code: self._stats_dialogs.remove(dialog))
+            dialog.show()
+
+        worker = Worker(work)
+        worker.results.connect(found.extend)
+        worker.finished.connect(finished)
+        self._lyric_workers.append(worker)  # Stopped with the other small jobs.
+        worker.start()
+
+    def _star_power_pool(self) -> ProcessPoolExecutor:
+        if self._multiplier_pool is None:
+            self._multiplier_pool = ProcessPoolExecutor(1)
+        return self._multiplier_pool
+
+    def draw_path(self, record: SongRecord, instrument: str, difficulty: str) -> None:
+        """Find and draw the best star power path for one track, in another process."""
+        part = (instrument, difficulty)
+        if part in record.drawing:
+            return
+        pool = self._star_power_pool()
+        record.drawing.add(part)
+        found: list[jobs.PathDrawing | str] = []
+
+        def work() -> Iterator[jobs.PathDrawing | str]:
+            try:
+                yield pool.submit(jobs.draw_path, record.chart, instrument, difficulty).result()
+            except Exception as error:  # Shown, and the button can be pressed again.
+                yield jobs.describe(error)
+
+        def finished() -> None:
+            record.drawing.discard(part)
+            if worker in self._multiplier_workers:
+                self._multiplier_workers.remove(worker)
+            if record in self.inspector.records:
+                self.inspector.refresh_details()
+            if worker.cancelled or not found:
+                return
+            result = found[0]
+            if isinstance(result, str):
+                self.inform("Star power path", f"{record.title()}: {result}", warning=True)
+                return
+            # The path gives the average multiplier too, so the table can show it.
+            record.multipliers[part] = result.average
+            if record in self.inspector.records:
+                self.inspector.refresh_details()
+            dialog = PathDialog(self, record.title(), result)
+            self._path_dialogs.append(dialog)
+            dialog.finished.connect(lambda _code: self._path_dialogs.remove(dialog))
+            dialog.show()
+
+        worker = Worker(work)
+        worker.results.connect(found.extend)
+        worker.finished.connect(finished)
+        self._multiplier_workers.append(worker)
+        self.inspector.refresh_details()
+        worker.start()
+
+    @property
+    def multiplier_file(self) -> Path:
+        """Where worked out multipliers are saved, so they are not worked out again."""
+        default = data_folder() / "multipliers.sqlite3"
+        return Path(str(self.settings.value("cache/multipliers", str(default))))
+
+    @property
+    def working_out_multipliers(self) -> bool:
+        """Whether songs' multipliers are being worked out in the background."""
+        return self._multipliers is not None
+
+    def start_multipliers(self, again: Sequence[SongRecord] = ()) -> None:
+        """Work out every song's average star power multipliers, in the background.
+
+        Every instrument at every difficulty. Songs whose files have not changed
+        since last time use the saved results. The others are worked out in
+        other processes, the selected songs first; selecting songs later moves
+        them to the front.
+
+        Args:
+            again: Songs whose files changed, to work out again. Every song not
+                worked out yet is done as well.
+        """
+        settings = {record.chart: dict(record.disk) for record in self.model.records}
+        for record in again:
+            record.multipliers.clear()
+            record.multipliers_done = False
+        if self._multipliers is not None and self._multiplier_feed is not None:
+            # Running: changed songs join it, at the front. Songs it misses, because it
+            # was just ending, are picked up when it ends.
+            self._multiplier_settings.update(settings)
+            self._multiplier_records.update((record.chart, record) for record in again)
+            self._multiplier_feed.add((record.chart for record in again), first=True)
+            self._multiplier_total += len(again)
+            self._show_multiplier_progress()
+            return
+        records = [record for record in self.model.records if not record.multipliers_done]
+        if not records:
+            return
+        chosen = {id(record) for record in self.selected_records()}
+        records.sort(key=lambda record: id(record) not in chosen)  # Selected first.
+        charts = [record.chart for record in records]
+        self._multiplier_records = {record.chart: record for record in records}
+        self._multiplier_settings = settings
+        feed = jobs.Feed(charts)
+        self._multiplier_feed = feed
+        file = self.multiplier_file
+        stamps: dict[Path, str | None] = {}
+
+        def stamp(chart: Path) -> str | None:  # In the work's thread.
+            try:
+                status = chart.stat()
+            except OSError:
+                return None
+            found = self._multiplier_settings.get(chart, {})
+            return jobs.multiplier_stamp(status.st_size, status.st_mtime_ns, found)
+
+        def work() -> Iterator[tuple[Path, jobs.Multipliers | BaseException]]:
+            try:
+                saved: MultiplierCache | None = MultiplierCache(file)
+            except (OSError, sqlite3.Error):  # Worked out every time, then.
+                saved = None
+            try:
+                if saved is not None:
+                    for chart in charts:
+                        if worker.cancelled:
+                            return
+                        now = stamp(chart)
+                        found = saved.get(chart, now) if now else None
+                        if found is not None and feed.discard(chart):
+                            yield chart, found
+
+                def started(chart: Path) -> None:
+                    stamps[chart] = stamp(chart)  # Before it is read, in case it changes.
+
+                for chart, result in jobs.run_from_feed(
+                    jobs.all_multipliers,
+                    feed,
+                    multiplier_workers(),
+                    stop=lambda: worker.cancelled,
+                    started=started,
+                ):
+                    now = stamps.pop(chart, None)
+                    if saved is not None and now and not isinstance(result, BaseException):
+                        with contextlib.suppress(sqlite3.Error):  # Worked out again next time.
+                            saved.put(chart, now, result)
+                    yield chart, result
+            finally:
+                if saved is not None:
+                    saved.close()
+
+        def arrived(batch: list[tuple[Path, jobs.Multipliers | BaseException]]) -> None:
+            changed = []
+            for chart, result in batch:
+                record = self._multiplier_records.get(chart)
+                if record is None:
+                    continue
+                if not isinstance(result, BaseException):  # A song it fails on stays blank.
+                    record.multipliers.update(result)
+                record.multipliers_done = True
+                changed.append(record)
+            self._multiplier_count += len(batch)
+            self._show_multiplier_progress()
+            self.model.refresh(changed)
+            self._show_new_multipliers(changed)  # They can be errors or warnings.
+            if any(record in self.inspector.records for record in changed):
+                self.inspector.refresh_details()
+
+        def finished() -> None:
+            if self._multipliers is not worker:
+                return
+            self._multipliers = None
+            self._multiplier_feed = None
+            self.multiplier_label.setText("")
+            self.multiplier_progress.hide()
+            column = self.proxy.sortColumn()
+            if column >= 0 and COLUMNS[column].id in MULTIPLIER_COLUMNS:
+                self.proxy.resort()
+            # Songs that changed while this ran. Only after progress, so work that keeps
+            # failing does not start again forever.
+            waiting = any(not record.multipliers_done for record in self.model.records)
+            if not worker.cancelled and self._multiplier_count and waiting:
+                self.start_multipliers()
+
+        worker = Worker(work)
+        worker.failed.connect(
+            lambda message: self.statusBar().showMessage(
+                f"Star power multipliers stopped: {message}", 15000
+            )
+        )
+        self._multipliers = worker
+        self._multiplier_count = 0
+        self._multiplier_total = len(records)
+        self._show_multiplier_progress()
+        worker.results.connect(arrived)
+        worker.finished.connect(finished)
+        worker.start()
+
+    def _show_multiplier_progress(self) -> None:
+        done, total = self._multiplier_count, self._multiplier_total
+        self.multiplier_label.setText(f"Star power {done:,} / {total:,}")
+        self.multiplier_label.setToolTip(
+            "Working out every song's average star power multiplier. Selected songs go first."
+        )
+        self.multiplier_progress.setRange(0, total)
+        self.multiplier_progress.setValue(done)
+        self.multiplier_progress.show()
 
     def _ensure_idle(self) -> bool:
         if self._task is not None:
@@ -638,14 +1163,34 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Found {len(self.model.records):,} songs", 5000)
         if self.auto_analyse and not worker.cancelled:
             self.start_analysis()
+            self.start_multipliers()
 
-    def start_analysis(self) -> None:
-        """Read the notes of every song in the background."""
-        records = [
-            record
-            for record in self.model.records
-            if record.scan_error is None and record.stats is None
-        ]
+    def _recheck(self, records: Iterable[SongRecord]) -> None:
+        """Count mistakes and work out multipliers again in songs whose files changed.
+
+        Only what was already done, or is under way, is done again.
+        """
+        records = list(records)
+        again = [record for record in records if record.errors is not None]
+        if again:
+            self.start_analysis(again)
+        working = self._multiplier_feed is not None
+        stale = [record for record in records if record.multipliers_done or working]
+        if stale:
+            self.start_multipliers(stale)
+
+    def start_analysis(self, again: Sequence[SongRecord] = ()) -> None:
+        """Check songs for mistakes and read their notes, in the background.
+
+        Args:
+            again: Songs to check again because their files changed. Every song
+                not checked yet is checked as well.
+        """
+        for record in again:
+            record.errors = record.warnings = None
+        if self._analysis is not None:
+            return  # Songs waiting are picked up when the running analysis ends.
+        records = [record for record in self.model.records if record.errors is None]
         if not records:
             return
         by_chart = {record.chart: record for record in records}
@@ -655,29 +1200,43 @@ class MainWindow(QMainWindow):
         )
         self._analysis = worker
         self._analysed = 0
+        self.analysis_label.setText(f"Checking songs 0 / {len(records):,}")
+        self.analysis_progress.setRange(0, len(records))
+        self.analysis_progress.setValue(0)
+        self.analysis_progress.show()
 
         def arrived(batch: list[tuple[Path, Any]]) -> None:
             changed = []
             for chart, result in batch:
                 record = by_chart[chart]
-                if isinstance(result, BaseException):
-                    record.analysis_error = f"Notes could not be read: {jobs.describe(result)}"
+                if isinstance(result, BaseException):  # The check itself failed.
+                    record.analysis_error = f"Song could not be checked: {jobs.describe(result)}"
+                    record.errors, record.warnings = 1, 0
                 else:
-                    record.stats = result
+                    record.errors, record.warnings = result.errors, result.warnings
+                    if result.stats is not None:
+                        record.stats, record.analysis_error = result.stats, None
+                    elif record.scan_error is None:
+                        record.analysis_error = f"Notes could not be read: {result.error}"
                 changed.append(record)
             self._analysed += len(batch)
-            self.analysis_label.setText(f"Reading notes {self._analysed:,} / {len(records):,}")
+            self.analysis_label.setText(f"Checking songs {self._analysed:,} / {len(records):,}")
+            self.analysis_progress.setValue(self._analysed)
             self.model.refresh(changed)
             if any(record in self.inspector.records for record in changed):
                 self.inspector.refresh_details()
+            self.update_status()
 
         def finished() -> None:
             if self._analysis is worker:
                 self._analysis = None
                 self.analysis_label.setText("")
+                self.analysis_progress.hide()
                 column = self.proxy.sortColumn()
                 if column >= 0 and COLUMNS[column].id in ANALYSIS_COLUMNS:
                     self.proxy.resort()
+                if not worker.cancelled and any(r.errors is None for r in self.model.records):
+                    self.start_analysis()  # Songs that changed while this one ran.
 
         worker.results.connect(arrived)
         worker.finished.connect(finished)
@@ -740,6 +1299,13 @@ class MainWindow(QMainWindow):
 
         def finished(_worker: Worker) -> None:
             self.undo_stack.clear()
+            failed = {id(record) for record, _ in failures}
+            backups.record(
+                backup,
+                "Save song.ini changes",
+                (Entry.of(edit) for record, edit in ready if id(record) not in failed),
+            )
+            self._recheck(record for record, _ in ready)
             saved = len(ready) - len(failures)
             self.statusBar().showMessage(f"Saved {saved:,} songs. Originals are in {backup}", 10000)
             if failures:
@@ -831,17 +1397,16 @@ class MainWindow(QMainWindow):
                 record = by_folder[folder]
                 if isinstance(result, BaseException):
                     items.append(ReviewItem(record.title(), error=jobs.describe(result)))
-                elif result:
+                elif result.changes:
                     lines = [
                         change.path.name
                         + ": "
                         + ("new file" if change.creates else ", ".join(change.changes))
-                        for change in result
+                        for change in result.changes
                     ]
-                    created = sum(change.creates for change in result)
-                    items.append(
-                        ReviewItem(record.title(), lines, files=len(result), created=created)
-                    )
+                    created = sum(change.creates for change in result.changes)
+                    count = len(result.changes)
+                    items.append(ReviewItem(record.title(), lines, files=count, created=created))
             if not any(item.files for item in items):
                 self.inform(
                     title,
@@ -859,7 +1424,7 @@ class MainWindow(QMainWindow):
             folders = [
                 folder
                 for folder, result in planned
-                if not isinstance(result, BaseException) and result
+                if not isinstance(result, BaseException) and result.changes
             ]
             self._apply_images(function, folders, by_folder, backup, title)
 
@@ -890,15 +1455,18 @@ class MainWindow(QMainWindow):
                 if isinstance(result, BaseException):
                     errors.append(f"{record.title()}: {jobs.describe(result)}")
                 else:
-                    changed += len(result)
-                    for change in result:
+                    changed += len(result.changes)
+                    for change in result.changes:
                         self.thumbnails.forget(change.path)
+                    backups.record(backup, title, (c.entry() for c in result.changes))
+                    errors.extend(f"{record.title()}: {error}" for error in result.errors)
                 record.reload()
                 records.append(record)
             self.model.refresh(records)
 
         def finished(_worker: Worker) -> None:
             self.inspector.refresh(images=True)
+            self._recheck(by_folder[folder] for folder in folders)
             self.statusBar().showMessage(
                 f"{title}: {changed:,} files written. Originals are in {backup}", 10000
             )
@@ -914,45 +1482,29 @@ class MainWindow(QMainWindow):
         worker.results.connect(arrived)
         self._start(worker, "Writing images", len(folders), finished)
 
-    def check_songs(self) -> None:
-        """Look for mistakes in the selected songs."""
-        records = self.selected_records()
+    def check_songs(self, records: Sequence[SongRecord] | None = None) -> None:
+        """Look for mistakes in songs, the selected ones unless others are given."""
+        records = list(records) if records is not None else self.selected_records()
         if not records or not self._ensure_idle():
             return
         by_folder = {record.folder: record for record in records}
-        dialog = ProblemsDialog(self)
+        dialog = ProblemsDialog(self, choices=self.fix_choices)
+        if len(records) == 1:
+            dialog.setWindowTitle(f"Mistakes in {records[0].title()}")
         dialog.song_chosen.connect(lambda record: self.select_records([record]))
+        dialog.fix_requested.connect(self.fix_problems)
         self._problems = dialog
         dialog.show()
+
+        self._checked = set()
 
         def arrived(batch: list[tuple[Path, Any]]) -> None:
             rows = []
             for folder, result in batch:
-                record = by_folder[folder]
-                if isinstance(result, BaseException):
-                    rows.append(
-                        ProblemRow(
-                            record,
-                            record.title(),
-                            "Error",
-                            "not-checked",
-                            jobs.describe(result),
-                            "",
-                        )
-                    )
-                    continue
-                for problem in result:
-                    rows.append(
-                        ProblemRow(
-                            record,
-                            record.title(),
-                            problem.severity,
-                            problem.code,
-                            problem.message,
-                            problem.source,
-                        )
-                    )
+                rows += self._problem_rows(by_folder[folder], result)
+                self._checked.add(id(by_folder[folder]))
             dialog.add(rows)
+            self.model.refresh(by_folder[folder] for folder, _ in batch)
 
         worker = Worker(
             lambda: jobs.run_in_pool(
@@ -963,6 +1515,260 @@ class MainWindow(QMainWindow):
         self._start(
             worker, "Checking songs", len(by_folder), lambda _w: dialog.finish(len(by_folder))
         )
+
+    def _problem_rows(self, record: SongRecord, result: Any) -> list[ProblemRow]:
+        """Rows for the errors window from a song's check, updating its counts too.
+
+        Star power multipliers out of range are added, if they are known yet.
+        """
+        if isinstance(result, BaseException):
+            message = jobs.describe(result)
+            failed = ProblemRow(record, record.title(), "Error", "not-checked", message, "")
+            return [failed, *self._multiplier_rows(record)]
+        # The same check as in the background, so its counts can be updated.
+        record.errors = sum(problem.severity == "Error" for problem in result)
+        record.warnings = sum(problem.severity == "Warning" for problem in result)
+        return self._multiplier_rows(record) + [
+            ProblemRow(
+                record,
+                record.title(),
+                problem.severity,
+                problem.code,
+                problem.message,
+                problem.source,
+                jobs.timestamp(problem.seconds),
+                problem.section,
+                problem,
+            )
+            for problem in result
+        ]
+
+    @staticmethod
+    def _multiplier_rows(record: SongRecord) -> list[ProblemRow]:
+        """Rows for Expert tracks whose average multiplier is out of range. Not fixable."""
+        return [
+            ProblemRow(record, record.title(), p.severity, p.code, p.message, p.instrument)
+            for p in multiplier_problems(record.multipliers)
+        ]
+
+    def _show_new_multipliers(self, records: Sequence[SongRecord]) -> None:
+        """Update the open errors window for songs whose multipliers just arrived."""
+        dialog = self._problems
+        if dialog is None:
+            return
+        for record in records:
+            if id(record) not in self._checked:
+                continue
+            kept = [
+                row
+                for row in dialog.rows
+                if row.song is record and row.code not in (LOW_MULTIPLIER, HIGH_MULTIPLIER)
+            ]
+            dialog.replace(record, self._multiplier_rows(record) + kept)
+
+    # --- Fixing problems
+
+    def fix_choices(self) -> dict[str, str]:
+        """How to fix each kind of mistake that can be fixed, from Settings."""
+        return {
+            code: str(self.settings.value(f"fixes/{code}", default_choice(code)))
+            for code in (*SAFE, *CHOICES)
+        }
+
+    def open_settings(self) -> None:
+        """Show the Settings dialog, and keep what is chosen."""
+        dialog = SettingsDialog(self, self.fix_choices())
+        if not self.run_dialog(dialog):
+            return
+        for code, choice in dialog.choices().items():
+            self.settings.setValue(f"fixes/{code}", choice)
+        if self._problems is not None:
+            self._problems._fill()  # The Fix column depends on the choices.
+
+    def fix_problems(self, rows: Sequence[ProblemRow]) -> None:
+        """Fix chosen problems, after a review and a confirmation, keeping the originals."""
+        if not self._ensure_idle():
+            return
+        problems: dict[Path, list[jobs.Problem]] = {}
+        records: dict[Path, SongRecord] = {}
+        for row in rows:
+            if isinstance(row.problem, jobs.Problem) and isinstance(row.song, SongRecord):
+                problems.setdefault(row.song.folder, []).append(row.problem)
+                records[row.song.folder] = row.song
+        if not problems:
+            return
+        choices = tuple(sorted(self.fix_choices().items()))
+        items = [(folder, tuple(found)) for folder, found in problems.items()]
+        planned: list[tuple[tuple[Path, tuple[jobs.Problem, ...]], Any]] = []
+
+        def reviewed(worker: Worker) -> None:
+            if worker.cancelled:
+                return
+            review_items = []
+            ready = []
+            for item, result in planned:
+                record = records[item[0]]
+                if isinstance(result, BaseException):
+                    error = jobs.describe(result)
+                    review_items.append(ReviewItem(record.title(), error=error))
+                    continue
+                lines = [_fix_line(problem, what, "Fix") for problem, what in result.fixed]
+                lines += [_change_line(change) for change in result.changes]
+                lines += [_fix_line(problem, why, "Not fixed") for problem, why in result.skipped]
+                created = sum(change.creates for change in result.changes)
+                review_items.append(
+                    ReviewItem(record.title(), lines, files=len(result.changes), created=created)
+                )
+                if result.changes:
+                    ready.append(item)
+            if not ready:
+                details = "\n".join(
+                    line for item in review_items for line in item.lines[:5] or [item.error or ""]
+                )
+                self.inform("Fix problems", f"Nothing needs changing.\n\n{details}")
+                return
+            backup = self.new_backup_folder()
+            note = (
+                f"{RELEASED_WARNING}\n\nOriginal files will be copied to {backup}. To undo "
+                "these fixes later, use File ▸ Revert changes…"
+            )
+            review = ReviewDialog(self, "Fix problems", review_items, accept="Fix…", note=note)
+            if not self.run_dialog(review):
+                return
+            summary = files_summary(review.songs, review.files, review.created)
+            if not confirm_irreversible(
+                self, "Fix these problems?", summary, confirm="Fix", backup=backup
+            ):
+                return
+            self._apply_fixes(choices, ready, records, backup)
+
+        worker = Worker(
+            lambda: jobs.run_in_pool(jobs.FixJob(choices), items, jobs.default_workers(len(items)))
+        )
+        worker.results.connect(planned.extend)
+        self._start(worker, "Planning fixes", len(items), reviewed)
+
+    def _apply_fixes(
+        self,
+        choices: tuple[tuple[str, str], ...],
+        items: list[tuple[Path, tuple[jobs.Problem, ...]]],
+        records: dict[Path, SongRecord],
+        backup: Path,
+    ) -> None:
+        errors: list[str] = []
+        fixed = 0
+
+        def arrived(batch: list[tuple[tuple[Path, tuple[jobs.Problem, ...]], Any]]) -> None:
+            nonlocal fixed
+            changed = []
+            for item, result in batch:
+                record = records[item[0]]
+                if isinstance(result, BaseException):
+                    errors.append(f"{record.title()}: {jobs.describe(result)}")
+                    continue
+                fixed += len(result.fixed)
+                backups.record(backup, "Fix problems", (c.entry() for c in result.changes))
+                errors.extend(f"{record.title()}: {error}" for error in result.errors)
+                for change in result.changes:
+                    self.thumbnails.forget(change.path)
+                record.reload()
+                changed.append(record)
+            self.model.refresh(changed)
+
+        def finished(_worker: Worker) -> None:
+            touched = list(records.values())
+            self.inspector.refresh(images=True)
+            self._recheck(touched)
+            self.statusBar().showMessage(
+                f"Fixed {fixed:,} problems. Originals are in {backup}", 10000
+            )
+            if errors:
+                self.inform(
+                    "Fix problems",
+                    f"{len(errors):,} songs were not fixed:\n\n" + "\n".join(errors[:20]),
+                    warning=True,
+                )
+            self._refresh_problems(touched)
+
+        job = jobs.FixJob(choices, str(backup))
+        worker = Worker(lambda: jobs.run_in_pool(job, items, jobs.default_workers(len(items))))
+        worker.results.connect(arrived)
+        self._start(worker, "Fixing", len(items), finished)
+
+    def _refresh_problems(self, records: Sequence[SongRecord]) -> None:
+        """Check songs again and show their problems in the open errors window."""
+        dialog = self._problems
+        if dialog is None or not records:
+            return
+        by_folder = {record.folder: record for record in records}
+
+        def arrived(batch: list[tuple[Path, Any]]) -> None:
+            for folder, result in batch:
+                record = by_folder[folder]
+                dialog.replace(record, self._problem_rows(record, result))
+            self.model.refresh(by_folder[folder] for folder, _ in batch)
+
+        worker = Worker(
+            lambda: jobs.run_in_pool(
+                jobs.check, list(by_folder), jobs.default_workers(len(by_folder))
+            )
+        )
+        worker.results.connect(arrived)
+        self._start(worker, "Checking again", len(by_folder), lambda _w: None)
+
+    # --- Reverting
+
+    def revert_changes(self) -> None:
+        """Undo an earlier save, after a review and a confirmation."""
+        dialog = RevertDialog(self, backups.runs(self.backup_folder), self.backup_folder)
+        if not self.run_dialog(dialog):
+            return
+        run = dialog.chosen()
+        if run is None or not self._ensure_idle():
+            return
+        steps = backups.plan_revert(run)
+        by_folder: dict[Path, list[backups.Step]] = {}
+        for step in steps:
+            by_folder.setdefault(step.entry.path.parent, []).append(step)
+        items = [
+            ReviewItem(
+                folder.name,
+                [f"{step.entry.path.name}: {step.note}" for step in found],
+                files=sum(step.edit is not None for step in found),
+                created=sum(step.edit is not None and step.edit.creates for step in found),
+            )
+            for folder, found in by_folder.items()
+        ]
+        if not any(step.edit is not None for step in steps):
+            lines = "\n".join(f"{s.entry.path}: {s.note}" for s in steps[:20])
+            self.inform("Revert changes", f"Nothing can be reverted.\n\n{lines}")
+            return
+        when = run.time.strftime("%Y-%m-%d %H:%M")
+        review = ReviewDialog(
+            self, f"Revert: {run.title}, {when}", items, accept="Revert…", note=""
+        )
+        if not self.run_dialog(review):
+            return
+        backup = self.new_backup_folder()
+        summary = files_summary(review.songs, review.files, review.created)
+        if not confirm_irreversible(
+            self, "Revert these changes?", summary, confirm="Revert", backup=backup
+        ):
+            return
+        done = backups.revert(steps, backup, f"Revert {run.title}, {when}")
+        errors = [f"{step.entry.path}: {error}" for step, error in done if error]
+        by_path = {record.folder: record for record in self.model.records}
+        touched = [by_path[folder] for folder in by_folder if folder in by_path]
+        for step, _ in done:
+            self.thumbnails.forget(step.entry.path)
+        for record in touched:
+            record.reload()
+        self.songs_changed(touched)
+        self.inspector.refresh(images=True)
+        self._recheck(touched)
+        self.statusBar().showMessage(f"Reverted {len(done) - len(errors):,} files", 10000)
+        if errors:
+            self.inform("Revert changes", "Some files were not reverted:\n\n" + "\n".join(errors))
 
     def reveal_selected(self) -> None:
         """Open the folder of the first selected song."""
@@ -976,6 +1782,7 @@ class MainWindow(QMainWindow):
         if not self._may_discard("Quit"):
             event.ignore()
             return
+        self.inspector.audio.stop()
         self._remember()
         self.stop_all()
         # The stack signals while it is destroyed, after this window is gone.
@@ -992,6 +1799,23 @@ class MainWindow(QMainWindow):
         urls = event.mimeData().urls()
         if urls:
             self.open_folder(Path(urls[0].toLocalFile()))
+
+
+def _fix_line(problem: jobs.Problem, what: str, verb: str) -> str:
+    """A line of the fix review: the problem, where it is, and what happens."""
+    where = f" at {jobs.timestamp(problem.seconds)}" if problem.seconds is not None else ""
+    return f"{verb}: {problem.message}{where} ({problem.code}). {what}"
+
+
+def _change_line(change: jobs.FileChange) -> str:
+    """A line of the fix review for one file."""
+    if change.creates:
+        return f"{change.path.name}: new file"
+    if change.removes:
+        return f"{change.path.name}: removed, with a copy kept in the backup"
+    details = "; ".join(change.changes[:6])
+    more = f" and {len(change.changes) - 6} more" if len(change.changes) > 6 else ""
+    return f"{change.path.name}: {details}{more}"
 
 
 def _scan(folder: Path) -> Iterator[SongRecord]:

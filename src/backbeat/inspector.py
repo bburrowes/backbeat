@@ -3,13 +3,27 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Final
 
-from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFocusEvent, QImageReader, QKeyEvent, QPixmap
+from PySide6.QtCore import QRectF, QSize, Qt, QUrl, Signal, SignalInstance
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QFocusEvent,
+    QImageReader,
+    QKeyEvent,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPaintEvent,
+    QPalette,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
+    QComboBox,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -18,6 +32,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -25,11 +40,32 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from backbeat.fields import BY_KEY, FIELDS, GROUPS, OTHER_GROUP, can_write, label
+from backbeat.audio import StreamFactory
+from backbeat.fields import BY_KEY, FIELDS, GROUPS, OTHER_GROUP, can_write, label, rich_html
+from backbeat.player import AudioPanel
 from backbeat.songs import SongRecord
 
 Change = tuple[SongRecord, str, str | None]
 
+DIFFICULTIES: Final = ("Expert", "Hard", "Medium", "Easy")
+TRACK_COLUMNS: Final = (
+    "Instrument",
+    "Difficulty",
+    "Notes",
+    "Avg NPS",
+    "Peak NPS",
+    "SP",
+    "Avg mult",
+    "Solos",
+)
+"""The table of a song's tracks."""
+TRACK_COLUMN_TIPS: Final = {
+    "Avg NPS": "Notes per second from the first note to the last, counting a chord once",
+    "Peak NPS": "Most notes in any one second, counting a chord once",
+    "SP": "Star power phrases",
+    "Avg mult": "Average multiplier on the best star power path, with Clone Hero's rules",
+}
+MULT_COLUMN: Final = TRACK_COLUMNS.index("Avg mult")
 ALBUM_SIZES: Final = ((500, 500), (512, 512))
 BACKGROUND_SIZES: Final = ((1280, 720), (1920, 1080), (2560, 1440))
 _WARN: Final = "color: #ffb020;"
@@ -47,6 +83,93 @@ def _picture(path: Path, box: int) -> tuple[QPixmap | None, tuple[int, int] | No
     if image.isNull():
         return None, None
     return QPixmap.fromImage(image), (size.width(), size.height())
+
+
+class ArtHeader(QWidget):
+    """Album art in front of the song's background, darkened and fading into the panel."""
+
+    # Out of 255: how much darker the background is drawn. Less on a light panel, so the
+    # fade into it does not pass through a muddy grey.
+    DIM: Final = 150
+    DIM_LIGHT: Final = 100
+
+    def __init__(self, art: QPixmap | None, background: QPixmap | None) -> None:
+        super().__init__()
+        self.art = art
+        self.background = background
+        self._scaled: QPixmap | None = None  # The background at the current size.
+        self._scaled_for = QSize()
+        self.setMinimumHeight(240)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self) -> QSize:
+        return QSize(400, 280)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        painter = QPainter(self)
+        painter.setRenderHints(
+            QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
+        )
+        area = QRectF(self.rect())
+        panel = self.palette().color(QPalette.ColorRole.Window)
+        if self.background is not None:
+            clip = QPainterPath()
+            clip.addRoundedRect(area, 8, 8)
+            painter.save()
+            painter.setClipPath(clip)
+            # Fill the whole header, cutting off what sticks out, like a cover photo.
+            if self._scaled is None or self._scaled_for != self.size():
+                self._scaled_for = self.size()
+                self._scaled = self.background.scaled(
+                    self.size(),
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            scaled = self._scaled
+            x = (scaled.width() - self.width()) // 2
+            y = (scaled.height() - self.height()) // 2
+            painter.drawPixmap(0, 0, scaled, x, y, self.width(), self.height())
+            dim = self.DIM_LIGHT if panel.lightness() > 128 else self.DIM
+            painter.fillRect(area, QColor(0, 0, 0, dim))
+            fade = QLinearGradient(0, area.height() * 0.4, 0, area.height())
+            clear = QColor(panel)
+            clear.setAlpha(0)
+            fade.setColorAt(0, clear)
+            fade.setColorAt(1, panel)
+            painter.fillRect(area, fade)
+            painter.restore()
+
+        side = int(min(self.height() - 40, self.width() - 40, 220))
+        box = QRectF((self.width() - side) / 2, (self.height() - side) / 2, side, side)
+        if self.art is None:
+            painter.setPen(
+                QPen(self.palette().color(QPalette.ColorRole.Mid), 1, Qt.PenStyle.DashLine)
+            )
+            painter.drawRoundedRect(box, 6, 6)
+            painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, "No album art")
+            return
+        art = self.art.scaled(
+            side,
+            side,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        target = QRectF(
+            (self.width() - art.width()) / 2,
+            (self.height() - art.height()) / 2,
+            art.width(),
+            art.height(),
+        )
+        if self.background is not None:
+            # A soft shadow, so the art stands out from the background.
+            painter.setPen(Qt.PenStyle.NoPen)
+            for spread in range(1, 13, 2):
+                painter.setBrush(QColor(0, 0, 0, 14))
+                painter.drawRoundedRect(
+                    target.adjusted(-spread, -spread + 4, spread, spread + 4), 6, 6
+                )
+        painter.drawPixmap(target.toRect(), art)
 
 
 class FieldEdit(QLineEdit):
@@ -96,6 +219,8 @@ class FieldRow(QWidget):
         self.remove = QToolButton()
         self.remove.setText("✕")
         self.remove.setAutoRaise(True)
+        # Disabled once the key is gone, so it must not hold focus: see multiplier_button.
+        self.remove.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.remove.setToolTip(f"Remove {key} from the selected songs")
         self.remove.clicked.connect(self._remove)
         layout.addWidget(self.edit, 1)
@@ -161,13 +286,24 @@ class Inspector(QWidget):
 
     stage_requested = Signal(list, str)
     add_field_requested = Signal()
+    path_requested = Signal(object, str, str)  # Song, instrument and difficulty.
+    lyrics_requested = Signal(object)
+    errors_requested = Signal(object)
+    stats_requested = Signal(object)
 
-    def __init__(self) -> None:
+    def __init__(self, audio_stream: Callable[[], StreamFactory | None] | None = None) -> None:
+        """Make the panel.
+
+        Args:
+            audio_stream: Gives the sound card to play songs on, when one is
+                played. The default sound card if left out.
+        """
         super().__init__()
         self.records: list[SongRecord] = []
         self.rows: dict[str, FieldRow] = {}
         self._built_keys: list[str] = []
         self._images_shown: tuple[object, ...] = ()
+        self._difficulty_song: SongRecord | None = None  # Whose difficulties are listed.
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -176,12 +312,14 @@ class Inspector(QWidget):
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         outer.addWidget(scroll)
+        self.scroll_area = scroll
         body = QWidget()
         scroll.setWidget(body)
         self.body = QVBoxLayout(body)
         self.body.setContentsMargins(8, 8, 8, 8)
 
         self.title = QLabel("No songs selected")
+        self.title.setTextFormat(Qt.TextFormat.RichText)  # Colours and italics in names.
         self.title.setWordWrap(True)
         self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         font = self.title.font()
@@ -195,6 +333,10 @@ class Inspector(QWidget):
         self.images_layout.setContentsMargins(0, 0, 0, 0)
         self.body.addWidget(self.images)
 
+        self.audio = AudioPanel(audio_stream)
+        self._audio_song: SongRecord | None = None
+        self.body.addWidget(self.audio)
+
         self.details = QLabel()
         self.details.setWordWrap(True)
         self.details.setTextFormat(Qt.TextFormat.RichText)
@@ -202,17 +344,55 @@ class Inspector(QWidget):
         self.details.linkActivated.connect(lambda link: QDesktopServices.openUrl(QUrl(link)))
         self.body.addWidget(self.details)
 
+        self.song_buttons = QWidget()
+        buttons = QHBoxLayout(self.song_buttons)
+        buttons.setContentsMargins(0, 0, 0, 0)
+        self.lyrics_button = QPushButton("Lyrics")
+        self.lyrics_button.setToolTip("Show the lyrics, one line for each phrase")
+        self.lyrics_button.clicked.connect(lambda: self._ask(self.lyrics_requested))
+        self.errors_button = QPushButton("Chart errors")
+        self.errors_button.setToolTip("Check the chart, song.ini and files for mistakes")
+        self.errors_button.clicked.connect(lambda: self._ask(self.errors_requested))
+        self.stats_button = QPushButton("Statistics")
+        self.stats_button.setToolTip(
+            "Everything about the chart: tempo, events, lanes, modifiers, phrases, scoring "
+            "and note density, for every track"
+        )
+        self.stats_button.clicked.connect(lambda: self._ask(self.stats_requested))
+        for button in (self.lyrics_button, self.errors_button, self.stats_button):
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # See path_button.
+            buttons.addWidget(button)
+        self.body.addWidget(self.song_buttons)
+
         self.tracks = QTreeWidget()
-        self.tracks.setHeaderLabels(
-            ["Instrument", "Difficulty", "Notes", "Peak NPS", "SP", "Avg mult", "Solos"]
-        )
-        self.tracks.headerItem().setToolTip(4, "Star power phrases")
-        self.tracks.headerItem().setToolTip(
-            5, "Average multiplier on the best star power path, with Clone Hero's rules"
-        )
+        self.tracks.setHeaderLabels(list(TRACK_COLUMNS))
+        for title, tip in TRACK_COLUMN_TIPS.items():
+            self.tracks.headerItem().setToolTip(TRACK_COLUMNS.index(title), tip)
         self.tracks.setRootIsDecorated(False)
         self.tracks.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.body.addWidget(self.tracks)
+
+        # Drawing the best path for one track. Both choices only apply to this.
+        self.path_row = QWidget()
+        path_row = QHBoxLayout(self.path_row)
+        path_row.setContentsMargins(0, 0, 0, 0)
+        self.difficulty = QComboBox()
+        self.difficulty.currentTextChanged.connect(lambda _text: self._show_path_row())
+        self.instrument = QComboBox()
+        self.instrument.currentTextChanged.connect(lambda _text: self._show_path_row())
+        self.path_button = QPushButton("Draw SP path")
+        # The button is disabled while drawing. If it had focus, Qt would pass it to the
+        # next field down, and the panel would scroll there.
+        self.path_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.path_button.setToolTip(
+            "Find the best star power path for this instrument and difficulty, with Clone "
+            "Hero's rules, and draw it on the chart"
+        )
+        self.path_button.clicked.connect(self._ask_for_path)
+        path_row.addWidget(self.difficulty)
+        path_row.addWidget(self.instrument)
+        path_row.addWidget(self.path_button, 1)
+        self.body.addWidget(self.path_row)
 
         self.fields_box = QWidget()
         self.fields_layout = QVBoxLayout(self.fields_box)
@@ -230,6 +410,10 @@ class Inspector(QWidget):
     def set_records(self, records: Sequence[SongRecord]) -> None:
         """Show these songs."""
         self.records = list(records)
+        song = self.records[0] if len(self.records) == 1 else None
+        if song is not self._audio_song:  # Keeps playing while the same song is shown.
+            self._audio_song = song
+            self.audio.set_folder(song.folder if song else None, _preview_start(song))
         self.refresh()
 
     def refresh(self, *, images: bool = False) -> None:
@@ -243,6 +427,8 @@ class Inspector(QWidget):
         records = self.records
         self._show_title()
         self._show_images()
+        if self._audio_song is not None:  # An edit to preview_start_time moves its marker.
+            self.audio.set_preview(_preview_start(self._audio_song))
         self.refresh_details()
         keys = self._keys()
         if keys != self._built_keys:
@@ -261,6 +447,8 @@ class Inspector(QWidget):
         self.tracks.setVisible(
             len(records) == 1 and bool(records[0].stats and records[0].stats.tracks)
         )
+        self._show_path_row()
+        self._show_song_buttons()
         if not records:
             self.details.setText("")
             return
@@ -308,22 +496,26 @@ class Inspector(QWidget):
                 extra.append(f"{len(stats.problems)} problems while reading")
             lines.append(", ".join(extra))
             for track in stats.tracks:
+                multiplier = record.multipliers.get((track.instrument, track.difficulty))
+                if (track.instrument, track.difficulty) not in record.multipliers:
+                    shown = "—" if record.multipliers_done else "…"  # "…": still working.
+                else:
+                    shown = "—" if multiplier is None else f"{multiplier:.3f}x"
                 self.tracks.addTopLevelItem(
                     QTreeWidgetItem(
                         [
                             track.instrument,
                             track.difficulty,
                             f"{track.notes:,}",
+                            f"{track.average_nps:.1f}",
                             f"{track.peak_nps:g}",
                             str(track.star_power),
-                            ""
-                            if track.star_power_multiplier is None
-                            else f"{track.star_power_multiplier:.3f}x",
+                            shown,
                             str(track.solos),
                         ]
                     )
                 )
-            for column in range(7):
+            for column in range(len(TRACK_COLUMNS)):
                 self.tracks.resizeColumnToContents(column)
             # Tall enough for every row, up to ten.
             rows = min(self.tracks.topLevelItemCount(), 10)
@@ -335,12 +527,75 @@ class Inspector(QWidget):
         self.details.setToolTip(str(record.folder))
         self.details.setText("<br>".join(lines))
 
+    def _show_path_row(self) -> None:
+        records = self.records
+        stats = records[0].stats if len(records) == 1 else None
+        self.path_row.setVisible(bool(stats and stats.tracks))
+        if stats is None:
+            return
+        record = records[0]
+        # Only difficulties this song charts, hardest first.
+        charted = [d for d in DIFFICULTIES if any(t.difficulty == d for t in stats.tracks)]
+        listed = [self.difficulty.itemText(i) for i in range(self.difficulty.count())]
+        if listed != charted or self._difficulty_song is not record:
+            # Each song starts on Expert, or its hardest difficulty if it has no Expert.
+            chosen = self.difficulty.currentText()
+            same_song = self._difficulty_song is record
+            self.difficulty.blockSignals(True)
+            self.difficulty.clear()
+            self.difficulty.addItems(charted)
+            self.difficulty.setCurrentText(
+                chosen if same_song and chosen in charted else charted[0]
+            )
+            self.difficulty.blockSignals(False)
+            self._difficulty_song = record
+        self._show_path_button(record, self.difficulty.currentText())
+
+    def _show_path_button(self, record: SongRecord, difficulty: str) -> None:
+        stats = record.stats
+        names = [t.instrument for t in stats.tracks if t.difficulty == difficulty] if stats else []
+        listed = [self.instrument.itemText(i) for i in range(self.instrument.count())]
+        if listed != names:
+            chosen = self.instrument.currentText()
+            self.instrument.blockSignals(True)
+            self.instrument.clear()
+            self.instrument.addItems(names)
+            if chosen in names:
+                self.instrument.setCurrentText(chosen)
+            self.instrument.blockSignals(False)
+        self.path_row.setVisible(bool(names))
+        drawing = (self.instrument.currentText(), difficulty) in record.drawing
+        self.path_button.setText("Drawing…" if drawing else "Draw SP path")
+        self.path_button.setEnabled(not drawing)
+
+    def _ask_for_path(self) -> None:
+        if len(self.records) == 1 and self.instrument.currentText():
+            self.path_requested.emit(
+                self.records[0], self.instrument.currentText(), self.difficulty.currentText()
+            )
+
+    def _ask(self, signal: SignalInstance) -> None:
+        if len(self.records) == 1:
+            signal.emit(self.records[0])
+
+    def _show_song_buttons(self) -> None:
+        records = self.records
+        self.song_buttons.setVisible(len(records) == 1)
+        if len(records) != 1:
+            return
+        stats = records[0].stats
+        has_lyrics = stats is None or stats.has_lyrics  # Not known until the notes are read.
+        self.lyrics_button.setEnabled(has_lyrics)
+        self.lyrics_button.setToolTip(
+            "Show the lyrics, one line for each phrase" if has_lyrics else "This song has no lyrics"
+        )
+
     def _show_title(self) -> None:
         records = self.records
         if not records:
             self.title.setText("No songs selected")
         elif len(records) == 1:
-            self.title.setText(records[0].title())
+            self.title.setText(_rich_title(records[0]))
         else:
             self.title.setText(f"{len(records):,} songs selected")
 
@@ -358,12 +613,20 @@ class Inspector(QWidget):
         records = self.records
         if len(records) == 1:
             record = records[0]
-            art = record.album_art
-            layout.addWidget(self._image(art, 220, "Album art", ALBUM_SIZES, "512x512"), 0, 0, 1, 2)
-            for number, path in enumerate(record.backgrounds[:4]):
+            art, art_size = _picture(record.album_art, 440) if record.album_art else (None, None)
+            backgrounds = record.backgrounds
+            first, first_size = _picture(backgrounds[0], 1200) if backgrounds else (None, None)
+            header = ArtHeader(art, first)
+            header.setToolTip(
+                "\n".join(str(path.name) for path in [record.album_art, *backgrounds] if path)
+            )
+            layout.addWidget(header, 0, 0, 1, 2)
+            layout.addWidget(self._captions(record, art_size, first_size), 1, 0, 1, 2)
+            # Numbered backgrounds, which games pick between at random.
+            for number, path in enumerate(backgrounds[1:4]):
                 layout.addWidget(
                     self._image(path, 160, path.name, BACKGROUND_SIZES, "720p, 1080p or 1440p"),
-                    1 + number // 2,
+                    2 + number // 2,
                     number % 2,
                 )
         elif records:
@@ -376,6 +639,41 @@ class Inspector(QWidget):
                 picture.setToolTip(str(path.parent.name))
                 layout.addWidget(picture, number // 6, number % 6)
         self.images.setVisible(bool(records))
+
+    def _captions(
+        self,
+        record: SongRecord,
+        art_size: tuple[int, int] | None,
+        background_size: tuple[int, int] | None,
+    ) -> QLabel:
+        """Names and sizes of the album art and first background, warning about bad ones."""
+        parts = []
+        images = [
+            (record.album_art, art_size, ALBUM_SIZES, "512x512"),
+            (
+                record.backgrounds[0] if record.backgrounds else None,
+                background_size,
+                BACKGROUND_SIZES,
+                "720p, 1080p or 1440p",
+            ),
+        ]
+        for path, size, sizes, wanted in images:
+            if path is None:
+                continue
+            if size is None:
+                parts.append(f"<span style='{_WARN}'>{_escape(path.name)} cannot be read</span>")
+            elif size not in sizes:
+                text = f"{_escape(path.name)} {size[0]}x{size[1]} (should be {wanted})"
+                parts.append(f"<span style='{_WARN}'>{text}</span>")
+            else:
+                parts.append(f"{_escape(path.name)} {size[0]}x{size[1]}")
+        if record.album_art is None:
+            parts.insert(0, f"<span style='{_MUTED}'>No album art</span>")
+        caption = QLabel("&nbsp;&nbsp;·&nbsp;&nbsp;".join(parts))
+        caption.setTextFormat(Qt.TextFormat.RichText)
+        caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        caption.setWordWrap(True)
+        return caption
 
     def _image(
         self, path: Path | None, box: int, name: str, sizes: Sequence[tuple[int, int]], wanted: str
@@ -460,6 +758,30 @@ class Inspector(QWidget):
             self.stage_requested.emit(changes, text)
         elif key in self.rows:
             self.rows[key].update_from(self.records)
+
+
+def _rich_title(song: SongRecord) -> str:
+    """``Artist - Name`` as HTML, with the tags each has, as in ``SongRecord.title``."""
+    artist, name = song.value("artist") or "", song.value("name") or ""
+    if song.artist and song.name:
+        return f"{rich_html(artist)} - {rich_html(name)}"
+    if song.name or song.artist:
+        return rich_html(name if song.name else artist)
+    return _escape(song.folder.name)
+
+
+def _preview_start(song: SongRecord | None) -> float:
+    """Seconds into the song where its preview starts, from ``preview_start_time``.
+
+    Includes an edit that is not saved yet. Nothing set, or a value that is not a
+    number, starts at the beginning.
+    """
+    if song is None:
+        return 0.0
+    try:
+        return max(float(song.value("preview_start_time") or 0) / 1000, 0.0)
+    except ValueError:
+        return 0.0
 
 
 def _escape(text: str) -> str:
