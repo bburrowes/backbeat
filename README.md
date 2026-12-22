@@ -116,8 +116,6 @@ and are not covered by it.
 
 ## Credits
 
-Backbeat is made by Bryan Burrowes.
-
 - The bass drum icon (`src/backbeat/icons/backbeat.png`) is by Magnific.
 - The difficulty icons (`src/backbeat/icons/difficulty/`) are from Clone Hero, and belong
   to Clone Hero's makers.
