@@ -1055,7 +1055,6 @@ def test_checking_for_mistakes(qtbot: Any, window: MainWindow, pack: Path) -> No
 def test_marking_explicit_lyrics_without_lyrics_stages_nothing(
     qtbot: Any, window: MainWindow, pack: Path, answers: Answers, monkeypatch: Any
 ) -> None:
-    monkeypatch.setattr(jobs, "fetch_word_list", lambda: None)
     open_pack(qtbot, window, pack)
     select(window, "Alpha", "Delta")
     window.mark_explicit()
@@ -1065,8 +1064,24 @@ def test_marking_explicit_lyrics_without_lyrics_stages_nothing(
 
 
 def test_explicit_job_reads_the_staged_value(pack: Path) -> None:
-    # A chart with lyrics needs the downloaded word list, so only the plumbing is tested here.
     assert jobs.ExplicitJob()(pack / "B song") == jobs.ExplicitResult(None, "")
+
+
+def test_explicit_lyrics_are_found_without_the_internet(
+    pack: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    def no_internet(*_: object, **__: object) -> None:
+        raise AssertionError("the internet was used")
+
+    monkeypatch.setattr(socket, "create_connection", no_internet)
+    monkeypatch.setattr(socket.socket, "connect", no_internet)
+    chart = pack / "B song" / "notes.chart"
+    lyrics = b'[Events]\n{\n  0 = E "phrase_start"\n  10 = E "lyric Fuck!"\n'
+    chart.write_bytes(chart.read_bytes().replace(b"[Events]\n{\n", lyrics))
+    result = jobs.ExplicitJob()(pack / "B song")
+    assert result.value == "True"
 
 
 def test_select_records_shows_hidden_songs(qtbot: Any, window: MainWindow, pack: Path) -> None:

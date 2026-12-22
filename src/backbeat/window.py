@@ -6,7 +6,6 @@ import contextlib
 import json
 import os
 import sqlite3
-import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
@@ -66,7 +65,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from backbeat import backups, jobs
+from backbeat import backups, jobs, paths
 from backbeat.audio import (
     SYSTEM_DEFAULT,
     StreamFactory,
@@ -96,6 +95,7 @@ from backbeat.dialogs import (
 from backbeat.fields import label
 from backbeat.ignores import IgnoreList
 from backbeat.inspector import Change, Inspector
+from backbeat.paths import data_folder
 from backbeat.player import DEFAULT_VOLUME
 from backbeat.rules import (
     DEFAULT,
@@ -130,19 +130,13 @@ COLUMN_LAYOUT = "window/column_layout"  # Where the columns' layout is saved.
 FixItem = tuple[Path, tuple[jobs.Problem, ...]]  # A song folder and the problems to fix in it.
 APP_ICON = Path(__file__).parent / "icons" / "backbeat.png"
 CREATOR = 'Bryan "python" Burrowes'
-CREDITS = "Bass drum icon by Magnific."
+CREDITS = "Bass drum icon by Magnific. Difficulty icons from Clone Hero."
+LICENCE = "MIT License. The icons belong to their makers and are not covered by it."
 
 
 def app_icon() -> QIcon:
     """Backbeat's icon, for its windows and the taskbar."""
     return QIcon(str(APP_ICON))
-
-
-def data_folder() -> Path:
-    """Where Backbeat keeps its own files."""
-    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
-        return Path(os.environ["LOCALAPPDATA"], "Backbeat")
-    return Path.home() / ".local" / "share" / "backbeat"
 
 
 def default_backup_folder() -> Path:
@@ -182,7 +176,7 @@ class MainWindow(QMainWindow):
     def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
         self.setWindowIcon(app_icon())
-        self.settings = settings or QSettings("Backbeat", "Backbeat")
+        self.settings = settings or paths.settings()  # Beside the program, if portable.
         self.rules = self.read_rules()  # How much checks that are not Bridge's count.
         # Issues chosen to be ignored, song by song.
         default_ignores = data_folder() / "ignored.json"
@@ -457,7 +451,8 @@ class MainWindow(QMainWindow):
             "View and bulk edit Clone Hero charts.\n\n"
             f"Created by {CREATOR}.\n\n"
             "Uses chartography to read, check and edit songs.\n\n"
-            f"{CREDITS}"
+            f"{CREDITS}\n\n"
+            f"{LICENCE}"
         )
         return box
 
@@ -1390,7 +1385,6 @@ class MainWindow(QMainWindow):
         results: list[tuple[Path, Any]] = []
 
         def work() -> Iterator[tuple[Path, Any]]:
-            jobs.fetch_word_list()
             yield from jobs.run_in_pool(job, list(by_folder), jobs.default_workers(len(by_folder)))
 
         def finished(worker: Worker) -> None:

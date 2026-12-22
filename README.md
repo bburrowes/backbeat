@@ -79,8 +79,8 @@ puts the PyPI version back.
   Originals are copied to `%LOCALAPPDATA%\Backbeat\backups\<date and time>`, which you
   can change under File. A song without `song.ini` gets one, started from the chart.
 - **Songs menu**, also on right-click:
-  - Mark explicit lyrics: staged, so you can review it. A list of slurs is downloaded
-    the first time.
+  - Mark explicit lyrics: staged, so you can review it. The list of slurs is part of
+    chartography, so no internet connection is needed.
   - Check for mistakes: shows the problems Bridge's chart checker would find.
   - Resize images: album art to 512x512, backgrounds to 720p, 1080p or 1440p.
   - Replace album art or background.
@@ -100,21 +100,57 @@ have no backup.
 Only edit charts you are preparing for release. Games treat an edited copy of a released
 chart as a different song, with its own leaderboard.
 
+## Licence
+
+MIT, for Backbeat's own code: see [LICENSE](LICENSE). The images below belong to others
+and are not covered by it.
+
 ## Credits
 
-The bass drum icon (`src/backbeat/icons/backbeat.png`) is by Magnific. Help ▸ About
-Backbeat credits it too.
+Backbeat is made by Bryan Burrowes.
 
-The following sources were used in the development of [chartography](https://github.com/bburrowes/chartography), the package that powers the backend of Backbeat.
+- The bass drum icon (`src/backbeat/icons/backbeat.png`) is by Magnific.
+- The difficulty icons (`src/backbeat/icons/difficulty/`) are from Clone Hero, and belong
+  to Clone Hero's makers.
+
+Help ▸ About Backbeat credits both.
+
+### chartography
+
+[chartography](https://pypi.org/project/chartography/) (MIT licence), also by Bryan
+Burrowes, reads, checks and edits the songs. It draws on:
+
 - [scan-chart](https://github.com/Geomitron/scan-chart) by Geomitron (MIT licence), the
-  library behind [Bridge](https://github.com/Geomitron/Bridge). `validate()` and
-  `validate_folder()` are ports of its checks, and the chart readers follow its rules, which match Clone Hero's.
+  library behind [Bridge](https://github.com/Geomitron/Bridge). chartography's mistake
+  checks are ports of its checks, so Backbeat's results match Bridge's, and its chart
+  readers follow scan-chart's rules, which match Clone Hero's.
+- [profanity-list](https://github.com/dsojevic/profanity-list) by David Sojevic (MIT
+  licence), the list of slurs behind Mark explicit lyrics. It is included in chartography,
+  masked so its words are not readable in its files, so nothing is downloaded.
 - [GuitarGame_ChartFormats](https://github.com/TheNathannator/GuitarGame_ChartFormats) by
   TheNathannator, for documenting the file formats.
-- [profanity-list](https://github.com/dsojevic/profanity-list) by David Sojevic (MIT licence),
-  for the list of slurs that `mark_explicit` downloads.
 - [CHOpt](https://github.com/GenericMadScientist/CHOpt) by GenericMadScientist, for showing
   how Clone Hero scores and star power work. No code is copied from it.
+
+chartography's `THIRD_PARTY_NOTICES.md` has the full licence notices.
+
+### Libraries
+
+Backbeat is built with these. The portable copy includes them, and a `licenses` folder
+with each one's licence, and an index.
+
+| Library | Used for | Licence |
+|---|---|---|
+| [Qt](https://www.qt.io/) via [PySide6](https://pypi.org/project/PySide6-Essentials/) | The interface | LGPL-3.0 |
+| [NumPy](https://numpy.org/), with OpenBLAS | Mixing audio | BSD-3-Clause |
+| [soundfile](https://pypi.org/project/soundfile/), with [libsndfile](https://libsndfile.github.io/libsndfile/) | Reading audio | BSD-3-Clause; libsndfile LGPL-2.1 |
+| [sounddevice](https://pypi.org/project/sounddevice/), with [PortAudio](https://www.portaudio.com/) | Playing audio | MIT; PortAudio MIT |
+| [Pillow](https://python-pillow.org/) | Resizing images and drawing star power paths | MIT-CMU |
+| [cffi](https://pypi.org/project/cffi/) and [pycparser](https://pypi.org/project/pycparser/) | Reaching libsndfile and PortAudio | MIT-0; BSD-3-Clause |
+| [Python](https://www.python.org/) | Running it all | PSF License |
+
+Qt and libsndfile are LGPL. The portable copy keeps them as separate libraries in its
+`_internal` folder, so they can be replaced with other builds, as the LGPL requires.
 
 
 ## Develop
@@ -128,3 +164,26 @@ uv run ruff format
 
 `jobs.py` holds the work done in other processes and does not import Qt. `songs.py`
 and `fields.py` do not import Qt either. The rest is the interface.
+
+## Build a portable copy
+
+```
+uv run python packaging/build.py --check "path/to/a few songs"
+```
+
+This makes `dist/Backbeat`, a folder that runs without Python or an installer, and
+`dist/Backbeat-<version>-windows-amd64.zip` to share. It is built for the system it runs
+on, so build on Windows for Windows and on a Mac for macOS.
+
+`--check` runs the built program on a folder of songs with `--self-test`. That opens the
+folder, waits for the checks and multipliers that run in other processes, loads the
+icons and the audio libraries without playing anything, and writes a report. Nothing is
+packaged unless every part worked. Leave `--check` out to build without testing.
+
+The copy is portable: a `portable.txt` beside `Backbeat.exe` makes it keep its settings
+(`settings.ini`), backups, multiplier cache and ignored issues in a `data` folder beside
+it, instead of the registry and `%LOCALAPPDATA%\Backbeat`. Deleting `portable.txt`
+switches back to the usual places. To try portable mode from source, set
+`BACKBEAT_PORTABLE` to a folder. Backbeat never needs the internet: the list of slurs for
+marking explicit lyrics is included in chartography (from 0.1.1). The self-test fails a
+build made with an older chartography, which downloaded it.

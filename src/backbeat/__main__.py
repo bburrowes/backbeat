@@ -26,6 +26,14 @@ def main() -> int:
     window = MainWindow()
     window.show()
     arguments = [argument for argument in sys.argv[1:] if not argument.startswith("-")]
+    if "--self-test" in sys.argv[1:]:  # Checks a built program: see backbeat.selftest.
+        from backbeat import selftest
+
+        if len(arguments) != 2:
+            if sys.stderr is not None:  # A windowed program has nowhere to print.
+                print("usage: Backbeat --self-test FOLDER REPORT", file=sys.stderr)
+            return 2
+        return selftest.run(app, window, Path(arguments[0]), Path(arguments[1]))
     folder = (
         Path(arguments[0]) if arguments else Path(str(window.settings.value("library/folder", "")))
     )

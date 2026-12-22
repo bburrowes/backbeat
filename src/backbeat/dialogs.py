@@ -439,8 +439,8 @@ class ExplicitDialog(QDialog):
             f"Sets explicit_lyrics = True for the {_plural(songs, 'selected song')} whose "
             "charted lyrics have strong profanity or slurs. Songs without charted lyrics are not "
             "marked, so check those by hand.\n\nThe results are staged, so you can review and undo "
-            "them before saving. The first time, a list of slurs is downloaded from "
-            "github.com/dsojevic/profanity-list."
+            "them before saving. The list of slurs, from github.com/dsojevic/profanity-list, "
+            "is included, so no internet connection is needed."
         )
         text.setWordWrap(True)
         layout.addWidget(text)

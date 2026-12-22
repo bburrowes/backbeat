@@ -1063,10 +1063,3 @@ class ExplicitJob:
         value = read_ini(edit.after).raw.get("explicit_lyrics")
         found = next((note[7:] for note in edit.changes if note.startswith("found: ")), "")
         return ExplicitResult(value, found)
-
-
-def fetch_word_list() -> None:
-    """Download the list of slurs once, before several processes need it."""
-    from chartography.analysis import profanity
-
-    profanity._strong_words()
