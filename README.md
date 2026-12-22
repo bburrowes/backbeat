@@ -1,6 +1,6 @@
 # Backbeat
 
-View and bulk edit Clone Hero charts (`.chart` and `.mid`) and their `song.ini` files.
+Advanced chart library manager, bulk edit Clone Hero charts (`.chart` and `.mid`) and their `song.ini` files, view detailed statistics of each chart, and catch and automatically fix errors.
 It uses [chartography](https://pypi.org/project/chartography/) to read, check and edit
 songs.
 
