@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QImageReader, QPixmap
+from chartography.edit import CHOICES, SAFE, can_fix, default_choice, options
+from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QImageReader, QPixmap, QWheelEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -20,15 +22,21 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
+    QScrollArea,
+    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from backbeat.backups import Run
 from backbeat.fields import can_write
+from backbeat.jobs import PathDrawing, timestamp
 
 RELEASED_WARNING: Final = (
     "Only edit charts you are preparing for release. Clone Hero and YARG treat an edited copy "
@@ -71,10 +79,11 @@ def confirm_irreversible(
     confirm: str,
     backup: Path | None,
 ) -> bool:
-    """Ask before doing something that Backbeat cannot undo.
+    """Ask before doing something that Edit > Undo cannot undo.
 
     Every action that writes files or throws away edits goes through here, so
-    none can skip the question. Cancel is the default, so Enter does not
+    none can skip the question. Written files can only be put back from their
+    backup, with File > Revert changes. Cancel is the default, so Enter does not
     confirm by accident.
 
     Args:
@@ -96,8 +105,8 @@ def confirm_irreversible(
         undo = "This cannot be undone, and there is no backup."
     else:
         undo = (
-            "This cannot be undone in Backbeat. Original files will be copied to:\n"
-            f"{backup}\nso they can be restored by hand."
+            "This cannot be undone with Edit ▸ Undo. Original files will be copied to:\n"
+            f"{backup}\nTo undo it later, use File ▸ Revert changes…"
         )
     box.setInformativeText(f"{summary}\n\n{undo}")
     go = box.addButton(confirm, QMessageBox.ButtonRole.DestructiveRole)
@@ -346,6 +355,297 @@ class AddFieldDialog(QDialog):
         self.key.textChanged.connect(lambda text: self.ok.setEnabled(can_write(text.strip())))
 
 
+class NoWheelComboBox(QComboBox):
+    """A dropdown that the scroll wheel does not change, so scrolling a page of
+    them never changes a setting by accident. The wheel scrolls the page instead."""
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802 - Qt's name.
+        event.ignore()
+
+
+class SettingsDialog(QDialog):
+    """Backbeat's settings. The Fixes page chooses how to fix each kind of mistake
+    that can be fixed, or to leave it alone."""
+
+    def __init__(self, parent: QWidget | None, choices: Mapping[str, str]) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.resize(760, 560)
+        layout = QVBoxLayout(self)
+        tabs = QTabWidget()
+        layout.addWidget(tabs)
+
+        page = QWidget()
+        form = QFormLayout(page)
+        intro = QLabel(
+            "How Fix problems… deals with each kind of mistake. Choose Make no changes to "
+            "leave that kind alone."
+        )
+        intro.setWordWrap(True)
+        form.addRow(intro)
+        self.boxes: dict[str, QComboBox] = {}
+        groups = (
+            ("One obvious fix", SAFE, "Fixed unless you choose otherwise."),
+            ("More than one fix", CHOICES, "Left alone until you choose a fix."),
+        )
+        for heading, codes, note in groups:
+            title = QLabel(f"<b>{heading}</b>")
+            title.setToolTip(note)
+            form.addRow(title)
+            for code in sorted(codes, key=lambda c: FIX_NAMES.get(c, c)):
+                box = NoWheelComboBox()
+                for option, text in options(code).items():
+                    box.addItem(text, option)
+                box.setCurrentIndex(max(box.findData(choices.get(code, default_choice(code))), 0))
+                box.setToolTip(code)
+                label = QLabel(FIX_NAMES.get(code, code))
+                label.setToolTip(code)
+                form.addRow(label, box)
+                self.boxes[code] = box
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        tabs.addTab(scroll, "Fixes")
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def choices(self) -> dict[str, str]:
+        """The chosen way to fix each kind."""
+        return {code: str(box.currentData()) for code, box in self.boxes.items()}
+
+
+class RevertDialog(QDialog):
+    """Every save that can be undone, newest first. One is chosen to revert."""
+
+    def __init__(self, parent: QWidget | None, runs: Sequence[Run], folder: Path) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Revert changes")
+        self.resize(800, 480)
+        self.runs = list(runs)
+        layout = QVBoxLayout(self)
+        intro = QLabel(
+            f"Each save copies the original files to {folder} first. Reverting puts them back, "
+            "except files that have changed again since, which are left alone. Reverting is a "
+            "save too, so it can be reverted."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        self.tree = QTreeWidget()
+        self.tree.setRootIsDecorated(False)
+        self.tree.setHeaderLabels(["When", "What", "Files"])
+        for run in self.runs:
+            item = QTreeWidgetItem(
+                [run.time.strftime("%Y-%m-%d %H:%M:%S"), run.title, str(len(run.entries))]
+            )
+            item.setToolTip(1, "\n".join(str(entry.path) for entry in run.entries[:30]))
+            self.tree.addTopLevelItem(item)
+        for column in range(3):
+            self.tree.resizeColumnToContents(column)
+        newest = self.tree.topLevelItem(0)
+        if newest is not None:
+            self.tree.setCurrentItem(newest)
+        layout.addWidget(self.tree, 1)
+        if not self.runs:
+            layout.addWidget(QLabel("Nothing has been saved yet."))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.revert_button = buttons.addButton("Revert…", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.revert_button.setEnabled(bool(self.runs))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.tree.itemDoubleClicked.connect(lambda *_: self.accept())
+
+    def chosen(self) -> Run | None:
+        """The save to revert."""
+        item = self.tree.currentItem()
+        return self.runs[self.tree.indexOfTopLevelItem(item)] if item is not None else None
+
+
+FIX_NAMES: Final = {
+    "empty-star-power": "Star power phrase with no notes",
+    "empty-solo-section": "Solo with no notes",
+    "empty-flex-lane": "Roll, tremolo or trill lane with no notes",
+    "overlapping-phrases": "Phrases that overlap",
+    "bad-end-event": "End event in the wrong place",
+    "duplicate-note": "The same note twice",
+    "orphan-modifier": "Modifier without a note",
+    "unfinished-note": "Note that never ends",
+    "bad-line": "Line in the chart that cannot be read",
+    "bad-sustain-gap": "Note too close to the end of a sustain",
+    "overlapping-sustain": "Sustain that overlaps the next note in its lane",
+    "baby-sustain": "Sustain too short to hold",
+    "extra-value": "Rating for an instrument that is not charted",
+    "invalid-chart": "Chart with the wrong file name",
+    "invalid-ini": "song.ini with the wrong file name",
+    "invalid-metadata": "song.ini without a [song] line",
+    "no-metadata": "No song.ini",
+    "album-art-size": "Album art of the wrong size",
+    "background-size": "Background of the wrong size",
+    "uneven-star-power": "Star power differs between difficulties",
+    "bad-star-power": "Star power ignored because of multiplier_note",
+    "invalid-value": "Bad value in song.ini",
+    "unmatched-solo": "Solo start or end without its partner",
+    "unknown-event": "Unusable event",
+    "unknown-note": "Unknown note type",
+    "unknown-phrase": "Unknown phrase type",
+    "five-lane-note": "5-lane drum note on a 4-lane kit",
+    "broken-note": "Note too close to the one before",
+    "bad-ini-line": "Line in song.ini that cannot be read",
+    "multiple-chart": "More than one chart",
+    "multiple-ini-files": "More than one .ini file",
+    "multiple-album-art": "More than one album art file",
+    "multiple-audio": "More than one file for an audio stem",
+    "multiple-video": "More than one video",
+}
+"""Names for people of the kinds of mistake that can be fixed."""
+
+
+class LyricsDialog(QDialog):
+    """A song's lyrics, one line for each phrase. The text can be selected and copied."""
+
+    def __init__(self, parent: QWidget | None, title: str, lines: list[str] | str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Lyrics: {title}")
+        self.resize(520, 640)
+        layout = QVBoxLayout(self)
+        self.text = QPlainTextEdit()
+        self.text.setReadOnly(True)
+        font = self.text.font()
+        font.setPointSizeF(font.pointSizeF() * 1.15)
+        self.text.setFont(font)
+        if isinstance(lines, str):  # Why they could not be read.
+            self.text.setPlainText(lines)
+        elif not lines:
+            self.text.setPlainText("This song has no lyrics.")
+        else:
+            self.text.setPlainText("\n".join(lines))
+        layout.addWidget(self.text, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        copy = buttons.addButton("Copy", QDialogButtonBox.ButtonRole.ActionRole)
+        copy.setEnabled(isinstance(lines, list) and bool(lines))
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text.toPlainText()))
+        buttons.rejected.connect(self.close)
+        layout.addWidget(buttons)
+
+
+class PathDialog(QDialog):
+    """The best star power path for one track: its notation, activations and drawing."""
+
+    def __init__(self, parent: QWidget | None, title: str, drawing: PathDrawing) -> None:
+        super().__init__(parent)
+        self.drawing = drawing
+        self.song_title = title
+        part = f"{drawing.difficulty} {drawing.instrument}"
+        self.setWindowTitle(f"Star power path: {title} ({part})")
+        self.resize(1100, 850)
+        layout = QVBoxLayout(self)
+
+        facts = [f"<b>{part}</b>", f"Path: <b>{drawing.notation or 'none'}</b>"]
+        score = f"Score: {drawing.score:,}"
+        if drawing.solo_bonus:
+            score += f" ({drawing.solo_bonus:,} from solos)"
+        facts.append(score)
+        if drawing.average is not None:
+            facts.append(f"Average multiplier: {drawing.average:.3f}x")
+        summary = QLabel("&nbsp;&nbsp;·&nbsp;&nbsp;".join(facts))
+        summary.setTextFormat(Qt.TextFormat.RichText)
+        summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(summary)
+        note = QLabel(
+            "Clone Hero's rules, hitting every note. The score includes solo bonuses, and the "
+            "average multiplier leaves them out, as the game does."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: palette(placeholder-text);")
+        layout.addWidget(note)
+
+        drums = any(row.skipped_fills is not None for row in drawing.activations)
+        self.activations = QTreeWidget()
+        self.activations.setRootIsDecorated(False)
+        labels = ["#", "Activate", "Ends", "Phrases", "Overlapped", "Gain"]
+        if drums:
+            labels.append("Fills skipped")
+        self.activations.setHeaderLabels(labels)
+        for number, row in enumerate(drawing.activations, start=1):
+            values = [
+                str(number),
+                timestamp(row.start),
+                timestamp(row.end),
+                str(row.phrases),
+                str(row.overlapped),
+                f"{row.gain:,}",
+            ]
+            if drums:
+                values.append(str(row.skipped_fills or 0))
+            self.activations.addTopLevelItem(QTreeWidgetItem(values))
+        if drawing.unused_phrases:
+            unused = f"{_plural(drawing.unused_phrases, 'phrase')} unused at the end"
+            self.activations.addTopLevelItem(QTreeWidgetItem(["", unused]))
+        for column in range(len(labels)):
+            self.activations.resizeColumnToContents(column)
+        rows = min(self.activations.topLevelItemCount(), 8)
+        self.activations.setFixedHeight(
+            self.activations.header().sizeHint().height()
+            + rows * max(self.activations.sizeHintForRow(0), 1)
+            + 6
+        )
+        layout.addWidget(self.activations)
+
+        pages = QWidget()
+        stack = QVBoxLayout(pages)
+        stack.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        for data in drawing.pages:
+            image = QPixmap()
+            image.loadFromData(data, "PNG")
+            page = QLabel()
+            page.setPixmap(image)
+            stack.addWidget(page)
+        scroll = QScrollArea()
+        scroll.setWidget(pages)
+        scroll.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(scroll, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        save = buttons.addButton("Save images…", QDialogButtonBox.ButtonRole.ActionRole)
+        save.setEnabled(bool(drawing.pages))
+        save.clicked.connect(self._save)
+        buttons.rejected.connect(self.close)
+        layout.addWidget(buttons)
+
+    def page_names(self, folder: Path) -> list[Path]:
+        """Where each page is saved in a folder."""
+        safe = "".join("_" if c in '<>:"/\\|?*' else c for c in self.song_title).strip()
+        part = f"{self.drawing.difficulty} {self.drawing.instrument}"
+        count = len(self.drawing.pages)
+        return [
+            folder / (f"{safe} - {part}" + (f" - {n}" if count > 1 else "") + ".png")
+            for n in range(1, count + 1)
+        ]
+
+    def _save(self) -> None:
+        name = QFileDialog.getExistingDirectory(self, "Save the path's images in")
+        if name:
+            self.save_to(Path(name))
+
+    def save_to(self, folder: Path) -> bool:
+        """Write the pages as PNG files, asking first if that replaces any."""
+        names = self.page_names(folder)
+        existing = [path for path in names if path.exists()]
+        if existing:
+            summary = f"{_plural(len(existing), 'file')} in {folder} will be replaced."
+            title = "Replace existing images?"
+            if not confirm_irreversible(self, title, summary, confirm="Replace", backup=None):
+                return False
+        for path, data in zip(names, self.drawing.pages, strict=True):
+            path.write_bytes(data)
+        return True
+
+
 # --- Problems
 
 
@@ -359,20 +659,49 @@ class ProblemRow:
     code: str
     message: str
     source: str
+    time: str = ""  # Where in the song, such as 1:05.250, for problems in the chart.
+    section: str = ""
+    problem: object = None  # The jobs.Problem, to fix it.
+
+
+def fix_label(code: str, choices: Mapping[str, str]) -> str:
+    """Whether a kind of mistake would be fixed, in a few words.
+
+    >>> fix_label("empty-star-power", {})
+    'Yes'
+    >>> fix_label("empty-star-power", {"empty-star-power": "ignore"})
+    'Ignored in Settings'
+    >>> fix_label("broken-note", {}), fix_label("no-sections", {})
+    ('Ignored in Settings', 'No')
+    """
+    if code not in SAFE and code not in CHOICES:
+        return "No"
+    if not can_fix(code, choices):
+        return "Ignored in Settings"
+    return "Yes" if code in SAFE else "Yes, as set in Settings"
 
 
 class ProblemsDialog(QDialog):
-    """Mistakes found in songs. Double-click one to select its song."""
+    """Mistakes found in songs. Double-click one to select its song.
+
+    Problems can be selected, several at once, and fixed from the right-click
+    menu or the Fix button. Selecting a song selects all of its problems.
+    """
 
     song_chosen = Signal(object)
+    fix_requested = Signal(list)  # The ProblemRows to fix.
 
     _ORDER: Final = {"Error": 0, "Warning": 1, "Info": 2}
+    _ROW: Final = Qt.ItemDataRole.UserRole + 1  # Which of self.rows an item is.
 
-    def __init__(self, parent: QWidget | None) -> None:
+    def __init__(
+        self, parent: QWidget | None, choices: Callable[[], Mapping[str, str]] | None = None
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Mistakes found")
-        self.resize(900, 600)
+        self.resize(1000, 600)
         self.rows: list[ProblemRow] = []
+        self._choices = choices or dict
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         self.summary = QLabel("Checking…")
@@ -385,13 +714,81 @@ class ProblemsDialog(QDialog):
         top.addWidget(self.level)
         layout.addLayout(top)
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Song / problem", "Severity", "Code", "File"])
-        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.setHeaderLabels(["Song / problem", "Time", "Severity", "Code", "File", "Fix"])
+        self.tree.headerItem().setToolTip(
+            1, "Where in the song the problem is, in minutes and seconds, for problems in the chart"
+        )
+        self.tree.headerItem().setToolTip(
+            5, "Whether Backbeat can fix it. Choose how to fix some kinds in Settings"
+        )
+        # Every column can be dragged wider, so long messages can be read. Double-click a
+        # column's edge to fit it to its text, and scroll sideways past the window's edge.
+        header = self.tree.header()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(False)
+        for column, width in enumerate((500, 80, 70, 170, 110, 150)):
+            header.resizeSection(column, width)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
         self.tree.itemDoubleClicked.connect(self._chosen)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._menu)
+        self.tree.itemSelectionChanged.connect(self._show_fix_button)
         layout.addWidget(self.tree, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.fix_button = buttons.addButton("Fix selected…", QDialogButtonBox.ButtonRole.ActionRole)
+        self.fix_button.setToolTip("Fix the selected problems that Backbeat can fix")
+        self.fix_button.clicked.connect(self._ask_to_fix)
         buttons.rejected.connect(self.close)
         layout.addWidget(buttons)
+        self._show_fix_button()
+
+    # --- Fixing
+
+    def selected_rows(self) -> list[ProblemRow]:
+        """The selected problems. A selected song counts as all of its problems shown."""
+        indexes: dict[int, None] = {}
+        for item in self.tree.selectedItems():
+            children = [item.child(n) for n in range(item.childCount())] or [item]
+            for child in children:
+                number = child.data(0, self._ROW) if child is not None else None
+                if number is not None:
+                    indexes[number] = None
+        return [self.rows[number] for number in indexes]
+
+    def fixable_rows(self) -> list[ProblemRow]:
+        """The selected problems that would be fixed."""
+        choices = self._choices()
+        return [row for row in self.selected_rows() if can_fix(row.code, choices)]
+
+    def replace(self, song: object, rows: Sequence[ProblemRow]) -> None:
+        """Show a song's problems again, after it was fixed."""
+        self.rows = [row for row in self.rows if row.song is not song] + list(rows)
+        self._fill()
+
+    def _show_fix_button(self) -> None:
+        count = len(self.fixable_rows())
+        self.fix_button.setEnabled(bool(count))
+        self.fix_button.setText(f"Fix {_plural(count, 'problem')}…" if count else "Fix selected…")
+
+    def _ask_to_fix(self) -> None:
+        rows = self.fixable_rows()
+        if rows:
+            self.fix_requested.emit(rows)
+
+    def _menu(self, point: QPoint) -> None:
+        menu = QMenu(self)
+        rows = self.fixable_rows()
+        action = menu.addAction(
+            f"Fix {_plural(len(rows), 'selected problem')}…" if rows else "Fix selected problems…"
+        )
+        action.setEnabled(bool(rows))
+        action.triggered.connect(self._ask_to_fix)
+        if self.selected_rows() and not rows:
+            menu.addAction(
+                "None of these can be fixed, or they are ignored in Settings"
+            ).setEnabled(False)
+        menu.exec(self.tree.viewport().mapToGlobal(point))
 
     def add(self, rows: Sequence[ProblemRow]) -> None:
         """Add problems as they are found."""
@@ -407,9 +804,10 @@ class ProblemsDialog(QDialog):
 
     def _fill(self) -> None:
         limit = self.level.currentData()
+        choices = self._choices()
         self.tree.clear()
         songs: dict[int, QTreeWidgetItem] = {}
-        for row in self.rows:
+        for number, row in enumerate(self.rows):
             if self._ORDER.get(row.severity, 2) > limit:
                 continue
             top = songs.get(id(row.song))
@@ -418,15 +816,28 @@ class ProblemsDialog(QDialog):
                 top.setData(0, Qt.ItemDataRole.UserRole, row.song)
                 songs[id(row.song)] = top
                 self.tree.addTopLevelItem(top)
-            child = QTreeWidgetItem([row.message, row.severity, row.code, row.source])
+            fix = fix_label(row.code, choices)
+            child = QTreeWidgetItem(
+                [row.message, row.time, row.severity, row.code, row.source, fix]
+            )
             child.setData(0, Qt.ItemDataRole.UserRole, row.song)
+            child.setData(0, self._ROW, number)
+            option = choices.get(row.code, default_choice(row.code))
+            child.setToolTip(
+                5, options(row.code).get(option, "Backbeat cannot fix this; it needs a person")
+            )
+            child.setToolTip(0, row.message)  # The whole message, however narrow the column.
+            child.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if row.section:
+                child.setToolTip(1, f"In {row.section}")
             if row.severity == "Error":
-                child.setForeground(1, QBrush(ERROR_COLOUR))
+                child.setForeground(2, QBrush(ERROR_COLOUR))
             elif row.severity == "Warning":
-                child.setForeground(1, QBrush(WARNING_COLOUR))
+                child.setForeground(2, QBrush(WARNING_COLOUR))
             top.addChild(child)
         if len(songs) <= 30:
             self.tree.expandAll()
+        self._show_fix_button()
 
     def _chosen(self, item: QTreeWidgetItem, _column: int) -> None:
         song = item.data(0, Qt.ItemDataRole.UserRole)

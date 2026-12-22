@@ -17,14 +17,31 @@ separate build step.
 
 - **Open a folder** with Ctrl+O, or drag it onto the window. Every song below it is
   listed. Instruments, note counts and peak NPS fill in while the notes are read.
+- **Star power**: every song's average SP multiplier, for every instrument and
+  difficulty, is worked out in the background after a scan. Selected songs go first.
+  Expert's appear in the Guitar SP, Bass SP and Drums SP columns; others are in the
+  column menu, and every track's is in the panel. Results are saved in
+  `%LOCALAPPDATA%\Backbeat\multipliers.sqlite3`, and only songs whose chart, or
+  `song.ini` settings that affect scoring, changed are worked out again.
+  An Expert multiplier below 4.0x or above 5.6x is an error; otherwise, below 4.7x or
+  above 5.3x is a warning. Both show in the ❌/⚠️ column and in Check for mistakes, and
+  cannot be fixed by Backbeat.
+- **Statistics**, a button in the panel, shows everything chartography knows about a
+  song: tempo, time signatures, events, lyrics and vocals, and for each track its
+  notes, lanes or pads, modifiers, phrases, scoring, notes per section and a graph of
+  note density. Copy puts what is shown on the clipboard as text.
 - **Select** with click, Shift+click, Ctrl+click, Shift+arrows, or Ctrl+A for every
   song shown. The search box (Ctrl+F) narrows the list. Hidden songs are never edited.
 - **Sort** by clicking a column header. Numbers sort as numbers, and blanks go last.
+  A third click, or View ▸ Sort by folder order, goes back to the order of the folders.
   Right-click a header to show or hide columns.
 - **Edit** in the panel on the right. It shows every `song.ini` field of the selected
   songs. Where they differ, a field shows "Multiple values". Typing there sets the value
   for every selected song. ✕ removes the key. "Add field…" adds any other key. Escape
   puts back a value you are typing. Double-click or F2 on a cell edits that one song.
+- **Listen** with the player under the album art. It plays every audio stem of the
+  song mixed together, leaving out `preview` and `crowd`. Click or drag the bar to seek.
+  It plays through Windows' default output; choose another under View ▸ Audio output.
 - **Edits are staged.** Changed cells are highlighted until saved. Ctrl+Z and Ctrl+Y
   undo and redo. Edit ▸ Discard edits drops them for the selected songs.
 - **Save** with Ctrl+S. You first see every change for every song, then a confirmation.
@@ -37,13 +54,25 @@ separate build step.
   - Resize images: album art to 512x512, backgrounds to 720p, 1080p or 1440p.
   - Replace album art or background.
 
-Anything that cannot be undone in Backbeat asks for confirmation first, and Cancel is
-the default. That covers saving, changing images, and dropping unsaved edits when you
-quit or open another folder. Changes to images are written as soon as you confirm;
-to undo them, restore the files from the backup folder.
+- **Fix problems**: in the Check for mistakes window, select problems (or whole songs),
+  right-click and choose Fix. Edit ▸ Settings chooses how each kind of mistake is fixed,
+  or whether it's left alone. Mistakes with one obvious fix are fixed by default; the
+  others are left alone until you choose a fix.
+
+Anything that Ctrl+Z cannot undo asks for confirmation first, and Cancel is the default.
+That covers saving, changing images, fixing problems, and dropping unsaved edits when you
+quit or open another folder. Files are written as soon as you confirm. To undo a save,
+image change or fix, use File ▸ Revert changes…, which puts the files back from the
+backup. It leaves alone any file that has changed since. Unsaved edits that you drop
+have no backup.
 
 Only edit charts you are preparing for release. Games treat an edited copy of a released
 chart as a different song, with its own leaderboard.
+
+## Credits
+
+The bass drum icon (`src/backbeat/icons/backbeat.png`) is by Magnific. Help ▸ About
+Backbeat credits it too.
 
 ## Develop
 

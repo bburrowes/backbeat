@@ -2,7 +2,7 @@ from pathlib import Path
 
 from chartography.model import Metadata
 
-from backbeat.fields import can_write, strip_tags
+from backbeat.fields import can_write, has_tags, rich_html, strip_tags
 from backbeat.songs import SongRecord, read_record
 
 
@@ -34,6 +34,19 @@ def test_reading_a_folder(pack: Path) -> None:
     assert not broken.editable and "[song]" in (broken.ini_problem or "")
     new = read_record(pack / "D no ini" / "notes.chart", Metadata(name="Delta", artist="Wu"))
     assert not new.has_ini and new.editable and new.disk == {"name": "Delta", "artist": "Wu"}
+
+
+def test_rich_text_tags_become_html() -> None:
+    assert rich_html("<color=#6ff536><b>py</b></color>") == (
+        '<span style="color:#6ff536"><b>py</b></span>'
+    )
+    assert rich_html("<i>A</i> & <u>B</u> <s>C</s>") == "<i>A</i> &amp; <u>B</u> <s>C</s>"
+    assert rich_html("<COLOR=red>x</COLOR>") == '<span style="color:red">x</span>'
+    # Tags that would not fit are left out, and anything else shows as written.
+    assert rich_html("<size=200%>Big</size> <3 a<b") == "Big &lt;3 a&lt;b"
+    # A colour that cannot be read is not passed on to Qt.
+    assert rich_html('<color="x;y:z">a</color>') == "<span>a</span>"
+    assert has_tags("<i>a</i>") and not has_tags("a <3")
 
 
 def test_titles_and_tags() -> None:
