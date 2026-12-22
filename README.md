@@ -4,6 +4,24 @@ View and bulk edit Clone Hero charts (`.chart` and `.mid`) and their `song.ini` 
 It uses [chartography](https://pypi.org/project/chartography/) to read, check and edit
 songs.
 
+<img width="2560" height="1359" alt="image" src="https://github.com/user-attachments/assets/8e5ae9a7-2b4d-4d1b-9f80-720023958eff" />
+
+## Features
+
+Backbeat is a feature-rich chart library manager, allowing users to:
+- Bulk edit large numbers of charts
+<img width="2554" height="1357" alt="image" src="https://github.com/user-attachments/assets/1d4ec452-8c9e-44e3-9846-7a0da312c3e1" />
+
+- View all errors and warnings, including new configurable custom flags, and fix simple ones automatically
+<img width="1245" height="787" alt="image" src="https://github.com/user-attachments/assets/2e6758eb-7f9c-424b-8017-b17622320335" />
+<img width="943" height="731" alt="image" src="https://github.com/user-attachments/assets/cbd2f38b-323c-4400-983c-271fa4995e88" />
+<img width="944" height="730" alt="image" src="https://github.com/user-attachments/assets/39982e1f-ee36-49eb-a33f-6186067f6c2f" />
+
+
+- View detailed statistics about a chart, and even calculate optimal star power pathing.
+<img width="945" height="1058" alt="image" src="https://github.com/user-attachments/assets/6c3addd4-1d99-4148-a7de-cc73830351c5" />
+<img width="1419" height="1091" alt="image" src="https://github.com/user-attachments/assets/0b56d30e-a5b2-4269-81d8-2cf89d9fb4f2" />
+
 ## Run
 
 ```
