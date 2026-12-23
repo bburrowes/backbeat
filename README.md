@@ -20,7 +20,7 @@ uv run backbeat                 # opens the last folder used
 uv run backbeat "D:/My pack"    # or a folder of your choice
 ```
 
-uv installs chartography from PyPI (`chartography[viz]>=0.1.0`). To try changes to a local
+uv installs chartography from PyPI (`chartography[viz]>=0.1.1`). To try changes to a local
 copy of chartography first, run `uv pip install -e ../chartography`; the next `uv sync`
 puts the PyPI version back.
 

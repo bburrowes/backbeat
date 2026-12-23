@@ -5,14 +5,21 @@ Makes ``dist/Backbeat``, a folder that runs without Python or an installer, and
 ``portable.txt``, so settings, backups and caches are kept in a ``data`` folder
 beside the program: see ``backbeat.paths``. Delete it to use the usual places.
 
-``--check FOLDER`` then runs the built program on a folder of songs, with
-``--self-test``, and fails unless everything worked: see ``backbeat.selftest``.
+It is built and tested in ``build/dist/Backbeat`` first, and zipped from there, so
+the zip never holds anyone's data. Only then is the program in ``dist/Backbeat``
+replaced. Its ``data`` folder is never touched, so a copy run from there keeps its
+settings and backups.
+
+``--check FOLDER`` runs the built program on a folder of songs, with
+``--self-test``, before anything is zipped or replaced, and stops unless everything
+worked: see ``backbeat.selftest``.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import re
 import shutil
@@ -26,6 +33,8 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 DIST = ROOT / "dist"
+STAGE = BUILD / "dist"  # Built and tested here, away from any data in DIST.
+KEEP = "data"  # In DIST/Backbeat: the settings and backups of a copy run from there.
 SYSTEMS = {"win32": "windows", "darwin": "macos"}
 
 README = """Backbeat {version}
@@ -54,7 +63,7 @@ def make_icon() -> Path:
 
 
 def build() -> Path:
-    """Run PyInstaller, and make the folder portable. Gives the folder."""
+    """Run PyInstaller in ``STAGE``, and make the folder portable. Gives the folder."""
     make_icon()
     import PyInstaller.__main__
 
@@ -63,11 +72,11 @@ def build() -> Path:
             str(ROOT / "packaging" / "backbeat.spec"),
             "--noconfirm",
             "--clean",
-            f"--distpath={DIST}",
+            f"--distpath={STAGE}",
             f"--workpath={BUILD / 'pyinstaller'}",
         ]
     )
-    folder = DIST / "Backbeat"
+    folder = STAGE / "Backbeat"
     version = metadata.version("backbeat")
     suffix = ".exe" if sys.platform == "win32" else ""
     (folder / "portable.txt").write_text(
@@ -148,31 +157,75 @@ def gather_licences(folder: Path) -> None:
 
 
 def package(folder: Path) -> Path:
-    """Zip the folder to share. Its own data folder, if a check made one, is left out."""
+    """Zip the built folder to share. It is only ever the one in ``STAGE``."""
+    if folder.parent != STAGE:
+        raise SystemExit(f"Only a fresh build in {STAGE} is zipped, never a copy in use.")
+    if (folder / KEEP).exists():
+        raise SystemExit(f"{folder / KEEP} exists, and must not be shared: not packaged.")
     system = SYSTEMS.get(sys.platform, sys.platform)
     name = f"Backbeat-{metadata.version('backbeat')}-{system}-{platform.machine().lower()}"
     archive = DIST / f"{name}.zip"
+    DIST.mkdir(exist_ok=True)
     archive.unlink(missing_ok=True)
-    data = folder / "data"
-    held = data.rename(BUILD / "data-held") if data.exists() else None
-    try:
-        shutil.make_archive(str(DIST / name), "zip", DIST, folder.name)
-    finally:
-        if held is not None:
-            held.rename(data)
+    shutil.make_archive(str(DIST / name), "zip", STAGE, folder.name)
     return archive
 
 
 def check(folder: Path, songs: Path) -> dict[str, object]:
-    """Run the built program's self-test on a folder of songs."""
+    """Run the built program's self-test on a folder of songs, in ``STAGE`` only."""
+    if folder.parent != STAGE:  # It deletes the data folder, so never on a copy in use.
+        raise SystemExit(f"The self-test only runs on a fresh build in {STAGE}.")
     program = folder / ("Backbeat.exe" if sys.platform == "win32" else "Backbeat")
     report = BUILD / "self-test.json"
     report.unlink(missing_ok=True)
-    shutil.rmtree(folder / "data", ignore_errors=True)  # Start as a new copy would.
+    shutil.rmtree(folder / KEEP, ignore_errors=True)  # Start as a new copy would.
     subprocess.run([str(program), "--self-test", str(songs), str(report)], timeout=300)
     result: dict[str, object] = json.loads(report.read_text(encoding="utf-8"))
-    shutil.rmtree(folder / "data", ignore_errors=True)  # Leave the folder as built.
+    shutil.rmtree(folder / KEEP, ignore_errors=True)  # Leave the folder as built.
     return result
+
+
+def _long(path: Path) -> str:
+    """A path Windows accepts past 260 characters."""
+    text = str(path.resolve())
+    return "\\\\?\\" + text if sys.platform == "win32" and not text.startswith("\\\\") else text
+
+
+def install(built: Path) -> Path:
+    """Put the new program in ``DIST/Backbeat``, keeping its ``data`` folder.
+
+    Everything else there is replaced. If Backbeat is running from there, its
+    files cannot be replaced, so nothing is changed and the build stops.
+    """
+    target = DIST / "Backbeat"
+    target.mkdir(parents=True, exist_ok=True)
+    internal = target / "_internal"
+    if internal.exists():
+        # Windows will not rename a folder whose files are in use: a test that
+        # changes nothing if it fails.
+        moved = target / "_internal.old"
+        try:
+            os.rename(_long(internal), _long(moved))
+        except OSError:
+            raise SystemExit(
+                f"Backbeat is running from {target}: close it and build again. "
+                f"Nothing there was changed. The new build is in {built}."
+            ) from None
+    for item in list(target.iterdir()):
+        if item.name == KEEP:
+            continue
+        if item.is_dir() and not item.is_symlink():
+            shutil.rmtree(_long(item))
+        else:
+            os.remove(_long(item))
+    for item in built.iterdir():
+        if item.name == KEEP:
+            continue
+        if item.is_dir():
+            shutil.copytree(item, target / item.name)
+        else:
+            shutil.copy2(item, target / item.name)
+    return target
 
 
 def main() -> int:
@@ -188,8 +241,11 @@ def main() -> int:
             return 1
     archive = package(folder)
     size = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+    target = install(folder)
     zipped = archive.stat().st_size / 1e6
-    print(f"Built {folder} ({size / 1e6:.0f} MB) and {archive} ({zipped:.0f} MB)")
+    print(f"Built {target} ({size / 1e6:.0f} MB) and {archive} ({zipped:.0f} MB)")
+    if (target / KEEP).exists():
+        print(f"Kept {target / KEEP}: its settings and backups are as they were.")
     return 0
 
 
