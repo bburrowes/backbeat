@@ -98,6 +98,11 @@ puts the PyPI version back.
   - Check explicit lyrics: staged, so you can review it. The list of slurs is part of
     chartography, so no internet connection is needed.
   - Check for mistakes: shows the problems Bridge's chart checker would find.
+  - Rescan selected songs (Shift+F5): reads them again after a change outside Backbeat,
+    and checks them and works out their star power again, skipping the saved results.
+    Staged edits are kept. The Check for mistakes window has the same as a Rescan button
+    at the bottom left, for the songs selected in it, or every song listed. It shows
+    their problems again as soon as they are checked.
   - Resize images: album art to 512x512, backgrounds to 720p, 1080p or 1440p.
   - Replace album art or background.
 

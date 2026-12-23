@@ -1027,6 +1027,7 @@ class ProblemsDialog(QDialog):
     song_chosen = Signal(object)
     fix_requested = Signal(list)  # The ProblemRows to fix.
     ignore_requested = Signal(list, bool)  # ProblemRows, and whether to ignore or stop.
+    rescan_requested = Signal(list)  # The songs to read and check again.
 
     _ORDER: Final = {"Error": 0, "Warning": 1, "Info": 2}
     _ROW: Final = Qt.ItemDataRole.UserRole + 1  # Which of self.rows an item is.
@@ -1083,12 +1084,23 @@ class ProblemsDialog(QDialog):
         select_all = QShortcut(QKeySequence(QKeySequence.StandardKey.SelectAll), self)
         select_all.setContext(Qt.ShortcutContext.WindowShortcut)
         select_all.activated.connect(self.select_all)
+        bottom = QHBoxLayout()
+        self.rescan_button = QPushButton("Rescan listed songs")
+        self.rescan_button.setToolTip(
+            "Read the songs again, after a change outside Backbeat, and check them again now. "
+            "Their star power is worked out again too"
+        )
+        self.rescan_button.clicked.connect(self._ask_to_rescan)
+        bottom.addWidget(self.rescan_button)
+        bottom.addStretch(1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         self.fix_button = buttons.addButton("Fix selected…", QDialogButtonBox.ButtonRole.ActionRole)
         self.fix_button.setToolTip("Fix the selected problems that Backbeat can fix")
         self.fix_button.clicked.connect(self._ask_to_fix)
         buttons.rejected.connect(self.close)
-        layout.addWidget(buttons)
+        bottom.addWidget(buttons)
+        layout.addLayout(bottom)
+        self.songs_checked = 0
         self._show_fix_button()
 
     # --- Fixing
@@ -1121,10 +1133,33 @@ class ProblemsDialog(QDialog):
         self.rows = [row for row in self.rows if row.song is not song] + list(rows)
         self._fill()
 
+    def rescan_songs(self) -> list[object]:
+        """The songs the Rescan button reads again: those selected, or else every one listed."""
+        items: list[QTreeWidgetItem | None] = list(self.tree.selectedItems()) or [
+            self.tree.topLevelItem(n) for n in range(self.tree.topLevelItemCount())
+        ]
+        songs: dict[int, object] = {}
+        for item in items:
+            song = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+            if song is not None:
+                songs.setdefault(id(song), song)
+        return list(songs.values())
+
     def _show_fix_button(self) -> None:
         count = len(self.fixable_rows())
         self.fix_button.setEnabled(bool(count))
         self.fix_button.setText(f"Fix {_plural(count, 'problem')}…" if count else "Fix selected…")
+        songs = len(self.rescan_songs())
+        if self.tree.selectedItems():
+            self.rescan_button.setText("Rescan song" if songs == 1 else f"Rescan {songs:,} songs")
+        else:
+            self.rescan_button.setText("Rescan listed songs")
+        self.rescan_button.setEnabled(bool(songs))
+
+    def _ask_to_rescan(self) -> None:
+        songs = self.rescan_songs()
+        if songs:
+            self.rescan_requested.emit(songs)
 
     def _ask_to_fix(self) -> None:
         rows = self.fixable_rows()
@@ -1176,6 +1211,7 @@ class ProblemsDialog(QDialog):
 
     def finish(self, songs: int) -> None:
         """Say that checking is over."""
+        self.songs_checked = songs
         bad = len({id(row.song) for row in self.rows if not row.ignored})
         self.summary.setText(
             f"Checked {_plural(songs, 'song')}: {_plural(bad, 'song')} with problems."

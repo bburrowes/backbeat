@@ -196,6 +196,7 @@ class MainWindow(QMainWindow):
         self._multiplier_feed: jobs.Feed[Path] | None = None
         self._multiplier_records: dict[Path, SongRecord] = {}
         self._multiplier_settings: dict[Path, dict[str, str]] = {}  # song.ini, by chart.
+        self._multiplier_fresh: set[Path] = set()  # Worked out again, not taken from the cache.
         self._multiplier_count = self._multiplier_total = 0
         self._lyric_workers: list[Worker] = []
         self._lyrics_dialogs: list[LyricsDialog] = []  # Kept, so they are not deleted.
@@ -394,6 +395,12 @@ class MainWindow(QMainWindow):
         self.background_action = a("Replace &background…", lambda: self.change_images("background"))
         self.check_action = a("&Check for mistakes", self.check_songs)
         self.reveal_action = a("Open song &folder", self.reveal_selected, "Ctrl+E")
+        self.rescan_selected_action = a(
+            "Rescan &selected songs",
+            self.rescan_selected,
+            "Shift+F5",
+            "Read the selected songs again, and work out their checks and star power again",
+        )
 
         self.dark_action = QAction("&Dark mode", self, checkable=True)
         self.dark_action.toggled.connect(self.set_dark)
@@ -460,7 +467,7 @@ class MainWindow(QMainWindow):
         self.about_box().exec()
 
     def _add_song_actions(self, menu: QMenu) -> None:
-        menu.addActions([self.explicit_action, self.check_action])
+        menu.addActions([self.explicit_action, self.check_action, self.rescan_selected_action])
         menu.addSeparator()
         menu.addActions([self.resize_action, self.album_action, self.background_action])
         menu.addSeparator()
@@ -817,6 +824,7 @@ class MainWindow(QMainWindow):
             self.album_action,
             self.background_action,
             self.check_action,
+            self.rescan_selected_action,
         ):
             action.setEnabled(bool(selected) and not busy)
         self.add_field_action.setEnabled(bool(selected))
@@ -892,6 +900,7 @@ class MainWindow(QMainWindow):
         self._analysis = None
         self._multipliers = None
         self._multiplier_feed = None
+        self._multiplier_fresh.clear()
         self.multiplier_label.setText("")
         self.multiplier_progress.hide()
         self._multiplier_workers = []
@@ -1024,7 +1033,7 @@ class MainWindow(QMainWindow):
         """Whether songs' multipliers are being worked out in the background."""
         return self._multipliers is not None
 
-    def start_multipliers(self, again: Sequence[SongRecord] = ()) -> None:
+    def start_multipliers(self, again: Sequence[SongRecord] = (), fresh: bool = False) -> None:
         """Work out every song's average star power multipliers, in the background.
 
         Every instrument at every difficulty. Songs whose files have not changed
@@ -1035,8 +1044,11 @@ class MainWindow(QMainWindow):
         Args:
             again: Songs whose files changed, to work out again. Every song not
                 worked out yet is done as well.
+            fresh: Work ``again`` out even if the saved results look current.
         """
         settings = {record.chart: dict(record.disk) for record in self.model.records}
+        if fresh:
+            self._multiplier_fresh.update(record.chart for record in again)
         for record in again:
             record.multipliers.clear()
             record.multipliers_done = False
@@ -1080,6 +1092,8 @@ class MainWindow(QMainWindow):
                     for chart in charts:
                         if worker.cancelled:
                             return
+                        if chart in self._multiplier_fresh:
+                            continue
                         now = stamp(chart)
                         found = saved.get(chart, now) if now else None
                         if found is not None and feed.discard(chart):
@@ -1110,6 +1124,7 @@ class MainWindow(QMainWindow):
                 record = self._multiplier_records.get(chart)
                 if record is None:
                     continue
+                self._multiplier_fresh.discard(chart)
                 if not isinstance(result, BaseException):  # A song it fails on stays blank.
                     record.multipliers.update(result)
                 record.multipliers_done = True
@@ -1181,6 +1196,65 @@ class MainWindow(QMainWindow):
         """Read the current folder again."""
         if self.root is not None:
             self.open_folder(self.root)
+
+    def rescan_selected(self) -> None:
+        """Read the selected songs again: see ``rescan_songs``."""
+        self.rescan_songs(self.selected_records())
+
+    def rescan_songs(self, records: Sequence[SongRecord]) -> bool:
+        """Read songs again, and check them and work out their star power again.
+
+        For songs changed outside Backbeat. Their ``song.ini`` and images are read
+        again; staged edits are kept. Star power multipliers are worked out again
+        even if the saved ones look current.
+
+        Returns:
+            Whether they were read again: not while another task runs.
+        """
+        records = list(records)
+        if not records or not self._ensure_idle():
+            return False
+        for record in records:
+            if record.album_art is not None:
+                self.thumbnails.forget(record.album_art)
+            record.reload()
+            if record.album_art is not None:
+                self.thumbnails.forget(record.album_art)
+            record.audio_seconds = None  # The audio may have changed too.
+            record.analysis_error = None
+        self.songs_changed(records)
+        self.inspector.refresh(images=True)
+        self.start_analysis(records)
+        self.start_multipliers(records, fresh=True)
+        self.statusBar().showMessage(f"Rescanning {len(records):,} songs", 5000)
+        return True
+
+    def _rescan_from_problems(self, songs: Sequence[object]) -> None:
+        """Rescan songs from the errors window, and show their problems again at once."""
+        dialog = self._problems
+        records = [song for song in songs if isinstance(song, SongRecord)]
+        if dialog is None or not self.rescan_songs(records):
+            return
+        by_folder = {record.folder: record for record in records}
+
+        def arrived(batch: list[tuple[Path, Any]]) -> None:
+            for folder, result in batch:
+                record = by_folder[folder]
+                dialog.replace(record, self._problem_rows(record, result))
+            self.model.refresh(by_folder[folder] for folder, _ in batch)
+
+        worker = Worker(
+            lambda: jobs.run_in_pool(
+                jobs.check, list(by_folder), jobs.default_workers(len(by_folder))
+            )
+        )
+        worker.results.connect(arrived)
+        self._start(
+            worker,
+            "Checking songs again",
+            len(by_folder),
+            lambda _w: dialog.finish(dialog.songs_checked),
+        )
 
     def open_folder(self, folder: Path) -> bool:
         """Show the songs in a folder."""
@@ -1542,6 +1616,7 @@ class MainWindow(QMainWindow):
         dialog.song_chosen.connect(lambda record: self.select_records([record]))
         dialog.fix_requested.connect(self.fix_problems)
         dialog.ignore_requested.connect(self.set_ignored)
+        dialog.rescan_requested.connect(self._rescan_from_problems)
         self._problems = dialog
         dialog.show()
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +10,7 @@ from conftest import Answers, open_pack, picture, snapshot, wait_idle
 from PIL import Image
 from PySide6.QtCore import QByteArray, QItemSelectionModel, QPoint, QSettings, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QHeaderView, QLabel, QLineEdit
+from PySide6.QtWidgets import QApplication, QHeaderView, QLabel, QLineEdit, QMenu
 
 from backbeat import jobs
 from backbeat.completion import KEY_ROLE, FieldCompleter
@@ -726,6 +727,83 @@ def test_saving_works_out_only_songs_whose_score_can_change(
     wait_idle(qtbot, window)
     qtbot.waitUntil(lambda: not window.working_out_multipliers, timeout=60000)
     assert [chart.parent.name for chart in spy.fed] == ["A song"]
+
+
+def test_rescanning_selected_songs_reads_and_works_them_out_again(
+    qtbot: Any, window: MainWindow, pack: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    open_pack(qtbot, window, pack)
+    window.start_analysis()
+    qtbot.waitUntil(lambda: not window.analysing, timeout=60000)
+    work_out_multipliers(qtbot, window)
+    bravo = by_name(window, "Bravo")
+    select(window, "Alpha", "Bravo")
+    window.inspector.apply("genre", "Staged", "Set Genre")
+
+    # Changed outside Backbeat: song.ini, and the chart's notes.
+    ini = pack / "A song" / "song.ini"
+    ini.write_bytes(ini.read_bytes() + b"loading_phrase = Outside\r\n")
+    chart = bravo.chart
+    chart.write_bytes(chart.read_bytes() + b"[HardSingle]\n{\n  0 = N 0 0\n  192 = N 1 0\n}\n")
+
+    spy = FeedSpy()
+    monkeypatch.setattr(jobs, "run_from_feed", spy)
+    menu = QMenu()
+    window._add_song_actions(menu)
+    assert window.rescan_selected_action in menu.actions()
+    assert window.rescan_selected_action.isEnabled()
+    window.rescan_selected_action.trigger()
+    qtbot.waitUntil(lambda: not window.analysing, timeout=60000)
+    qtbot.waitUntil(lambda: not window.working_out_multipliers, timeout=60000)
+
+    assert bravo.value("loading_phrase") == "Outside"
+    assert bravo.value("genre") == "Staged"  # Staged edits are kept.
+    assert bravo.found is not None and bravo.multipliers_done
+    # Worked out again, both selected songs, even where the saved results look current.
+    assert sorted(path.parent.name for path in spy.fed) == ["A song", "B song"]
+    assert by_name(window, "Charlie").multipliers_done  # Others are left alone.
+
+
+def test_the_errors_window_rescans_songs_at_once(
+    qtbot: Any, window: MainWindow, pack: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    open_pack(qtbot, window, pack)
+    work_out_multipliers(qtbot, window)
+    window.save_rules(replace(window.rules, required={"album": "Error"}))
+    window.check_songs(window.model.records)
+    wait_idle(qtbot, window)
+    dialog = window._problems
+    assert dialog is not None
+    assert dialog.rescan_button.text() == "Rescan listed songs"
+    charlie = by_name(window, "Charlie")
+
+    def missing(song: object) -> list[str]:
+        return [r.source for r in dialog.rows if r.song is song and r.code == MISSING_FIELD]
+
+    assert missing(charlie) == ["song.ini: album"]
+    others = {id(r.song) for r in dialog.rows if r.song is not charlie}
+
+    # Fixed outside Backbeat, then rescanned from the window: only that song.
+    ini = charlie.folder / "song.ini"
+    ini.write_bytes(ini.read_bytes() + b"album = Debut\r\n")
+    spy = FeedSpy()
+    monkeypatch.setattr(jobs, "run_from_feed", spy)
+    top = next(
+        dialog.tree.topLevelItem(n)
+        for n in range(dialog.tree.topLevelItemCount())
+        if dialog.tree.topLevelItem(n).data(0, Qt.ItemDataRole.UserRole) is charlie
+    )
+    top.setSelected(True)
+    assert dialog.rescan_button.text() == "Rescan song"
+    qtbot.mouseClick(dialog.rescan_button, Qt.MouseButton.LeftButton)
+    wait_idle(qtbot, window)
+    qtbot.waitUntil(lambda: not window.working_out_multipliers, timeout=60000)
+
+    assert charlie.value("album") == "Debut"
+    assert missing(charlie) == []  # Shown at once, without checking again by hand.
+    assert {id(r.song) for r in dialog.rows if r.song is not charlie} == others
+    assert [chart.parent.name for chart in spy.fed] == [charlie.folder.name]
+    assert "Checked 6 songs" in dialog.summary.text()
 
 
 def test_selected_songs_are_worked_out_first(
