@@ -27,6 +27,7 @@ from PySide6.QtCore import (
     QByteArray,
     QItemSelection,
     QItemSelectionModel,
+    QLocale,
     QPoint,
     QSettings,
     QSize,
@@ -76,9 +77,11 @@ from backbeat.audio import (
 )
 from backbeat.backups import Entry
 from backbeat.cache import MultiplierCache
+from backbeat.convert import Converted, ConvertJob, Target
 from backbeat.dialogs import (
     RELEASED_WARNING,
     AddFieldDialog,
+    ConvertAudioDialog,
     ExplicitDialog,
     ImageDialog,
     LyricsDialog,
@@ -365,6 +368,11 @@ class MainWindow(QMainWindow):
             "Se&ttings…", self.open_settings, QKeySequence.StandardKey.Preferences
         )
         self.open_backups_action = a("Open backup folder", self.open_backup_folder)
+        self.clean_backups_action = a(
+            "&Clean up backup folder…",
+            self.clean_up_backups,
+            tip="Delete every backup, to free disk space",
+        )
         self.quit_action = a("&Quit", self.close, QKeySequence.StandardKey.Quit)
         self.about_action = a("&About Backbeat", self.show_about)
         self.folder_order_action = a("Sort by &folder order", self.clear_sort)
@@ -394,6 +402,11 @@ class MainWindow(QMainWindow):
         self.album_action = a("Replace &album art…", lambda: self.change_images("album"))
         self.background_action = a("Replace &background…", lambda: self.change_images("background"))
         self.check_action = a("&Check for mistakes", self.check_songs)
+        self.convert_action = a(
+            "Con&vert audio…",
+            self.convert_audio,
+            tip="Convert the selected songs' audio to Opus or Ogg Vorbis",
+        )
         self.reveal_action = a("Open song &folder", self.reveal_selected, "Ctrl+E")
         self.rescan_selected_action = a(
             "Rescan &selected songs",
@@ -411,7 +424,7 @@ class MainWindow(QMainWindow):
         file.addActions([self.open_action, self.rescan_action, self.save_action])
         file.addSeparator()
         file.addAction(self.revert_action)
-        file.addActions([self.backup_action, self.open_backups_action])
+        file.addActions([self.backup_action, self.open_backups_action, self.clean_backups_action])
         file.addSeparator()
         file.addAction(self.quit_action)
         edit = bar.addMenu("&Edit")
@@ -470,6 +483,7 @@ class MainWindow(QMainWindow):
         menu.addActions([self.explicit_action, self.check_action, self.rescan_selected_action])
         menu.addSeparator()
         menu.addActions([self.resize_action, self.album_action, self.background_action])
+        menu.addAction(self.convert_action)
         menu.addSeparator()
         menu.addActions([self.add_field_action, self.discard_action, self.reveal_action])
 
@@ -638,6 +652,74 @@ class MainWindow(QMainWindow):
         folder = self.backup_folder
         folder.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def clean_up_backups(self) -> None:
+        """Delete every backup, after showing how much space they take and asking."""
+        if not self._ensure_idle():
+            return
+        root = self.backup_folder
+        title = "Clean up backup folder"
+        folders = backups.stored(root)
+        if not folders:
+            self.inform(title, f"There are no backups in:\n{root}")
+            return
+        sizes: list[int] = []
+
+        def measured(worker: Worker) -> None:
+            if worker.cancelled or len(sizes) != len(folders):  # Stopped, or failed and said so.
+                return
+            count = f"{len(folders):,} backup{'s' if len(folders) != 1 else ''}"
+            summary = (
+                f"Backup folder: {root}\nDisk space used: {_data_size(sum(sizes))}, in {count}\n\n"
+                "Your songs are not touched, and neither is anything else in this folder."
+            )
+            if confirm_irreversible(
+                self,
+                f"{title}?",
+                summary,
+                confirm="Delete backups",
+                backup=None,
+                warning=(
+                    "This will permanently delete the files from the disk. "
+                    "Backbeat will not be able to restore from them anymore."
+                ),
+            ):
+                self._delete_backups(folders, sizes, title)
+
+        worker = Worker(lambda: (backups.size(folder) for folder in folders))
+        worker.results.connect(sizes.extend)
+        self._start(worker, "Measuring backups", len(folders), measured)
+
+    def _delete_backups(self, folders: list[Path], sizes: list[int], title: str) -> None:
+        results: list[str | None] = []  # Each folder's error, if any, in order.
+
+        def work() -> Iterator[str | None]:
+            for folder in folders:
+                try:
+                    backups.delete(folder)
+                    yield None
+                except OSError as error:  # Shown, and the others are still deleted.
+                    yield f"{folder.name}: {error}"
+
+        def finished(_worker: Worker) -> None:
+            left = [folder for folder in folders if folder.exists()]
+            freed = sum(
+                size for folder, size in zip(folders, sizes, strict=True) if folder not in left
+            )
+            self.statusBar().showMessage(
+                f"Backups deleted: {len(folders) - len(left):,}, freeing {_data_size(freed)}", 10000
+            )
+            errors = [error for error in results if error]
+            if errors:
+                self.inform(
+                    title,
+                    f"Not fully deleted ({len(errors):,}):\n\n" + "\n".join(errors[:20]),
+                    warning=True,
+                )
+
+        worker = Worker(work)
+        worker.results.connect(results.extend)
+        self._start(worker, "Deleting backups", len(folders), finished)
 
     # --- Things tests replace
 
@@ -825,6 +907,7 @@ class MainWindow(QMainWindow):
             self.background_action,
             self.check_action,
             self.rescan_selected_action,
+            self.convert_action,
         ):
             action.setEnabled(bool(selected) and not busy)
         self.add_field_action.setEnabled(bool(selected))
@@ -1604,6 +1687,144 @@ class MainWindow(QMainWindow):
         worker.results.connect(arrived)
         self._start(worker, "Writing images", len(folders), finished)
 
+    # --- Converting audio
+
+    def convert_target(self) -> Target:
+        """The format last chosen for converting audio, from Settings."""
+        default = Target()
+        codec = str(self.settings.value("convert/codec", default.codec))
+
+        def number(key: str, fallback: int) -> int:
+            try:
+                return int(float(str(self.settings.value(key, fallback))))
+            except ValueError:
+                return fallback
+
+        return Target(
+            "vorbis" if codec == "vorbis" else "opus",
+            bitrate=number("convert/bitrate", default.bitrate),
+            quality=number("convert/quality", default.quality),
+        )
+
+    def convert_audio(self) -> None:
+        """Convert the selected songs' audio, after review and confirmation."""
+        records = self.selected_records()
+        if not records or not self._ensure_idle():
+            return
+        dialog = ConvertAudioDialog(self, len(records), self.convert_target())
+        if not self.run_dialog(dialog):
+            return
+        target = dialog.target()
+        self.settings.setValue("convert/codec", target.codec)
+        self.settings.setValue("convert/bitrate", target.bitrate)
+        self.settings.setValue("convert/quality", target.quality)
+        title = f"Convert audio to {target.describe()}"
+        by_folder = {record.folder: record for record in records}
+        planned: list[tuple[Path, Converted | BaseException]] = []
+
+        def reviewed(worker: Worker) -> None:
+            if worker.cancelled:
+                return
+            items = []
+            for folder, result in planned:
+                record = by_folder[folder]
+                if isinstance(result, BaseException):
+                    items.append(ReviewItem(record.title(), error=jobs.describe(result)))
+                    continue
+                converting = [step for step in result.steps if step.output is not None]
+                left = [step.describe() for step in result.steps if step.output is None]
+                if not converting and not left:
+                    continue
+                # A new name makes a file, and replaces the original, which is removed.
+                renamed = sum(step.output != step.source for step in converting)
+                items.append(
+                    ReviewItem(
+                        record.title(),
+                        [step.describe() for step in converting],
+                        files=len(converting) + renamed,
+                        created=renamed,
+                        groups=[("Left as they are", left)] if left else [],
+                    )
+                )
+            if not any(item.files for item in items):
+                reasons = [line for item in items for _, lines in item.groups for line in lines]
+                self.inform(
+                    title,
+                    "No audio needs converting."
+                    + ("\n\n" + "\n".join(reasons[:20]) if reasons else ""),
+                )
+                return
+            review = ReviewDialog(self, title, items, accept="Convert…")
+            if not self.run_dialog(review):
+                return
+            backup = self.new_backup_folder()
+            summary = files_summary(review.songs, review.files, review.created)
+            if not confirm_irreversible(
+                self, f"{title}?", summary, confirm="Convert", backup=backup
+            ):
+                return
+            folders = [
+                folder
+                for folder, result in planned
+                if not isinstance(result, BaseException)
+                and any(step.output is not None for step in result.steps)
+            ]
+            self._apply_conversion(target, folders, by_folder, backup, title)
+
+        worker = Worker(
+            lambda: jobs.run_in_pool(
+                ConvertJob(target), list(by_folder), jobs.default_workers(len(by_folder))
+            )
+        )
+        worker.results.connect(planned.extend)
+        self._start(worker, "Looking at audio", len(by_folder), reviewed)
+
+    def _apply_conversion(
+        self,
+        target: Target,
+        folders: list[Path],
+        by_folder: dict[Path, SongRecord],
+        backup: Path,
+        title: str,
+    ) -> None:
+        self.inspector.audio.stop()  # Windows will not replace a file that is open.
+        errors: list[str] = []
+        converted = 0
+
+        def arrived(batch: list[tuple[Path, Converted | BaseException]]) -> None:
+            nonlocal converted
+            records = []
+            for folder, result in batch:
+                record = by_folder[folder]
+                if isinstance(result, BaseException):
+                    errors.append(f"{record.title()}: {jobs.describe(result)}")
+                else:
+                    backups.record(backup, title, result.entries)
+                    converted += sum(entry.action != "removed" for entry in result.entries)
+                    errors.extend(f"{record.title()}: {error}" for error in result.errors)
+                record.reload()
+                record.audio_seconds = None  # Read again from the new files.
+                records.append(record)
+            self.songs_changed(records)
+
+        def finished(_worker: Worker) -> None:
+            self.inspector.reload_audio()
+            self._recheck(by_folder[folder] for folder in folders)
+            self.statusBar().showMessage(
+                f"{title}: {converted:,} files converted. Originals are in {backup}", 10000
+            )
+            if errors:
+                self.inform(
+                    title,
+                    f"{len(errors):,} files were not converted:\n\n" + "\n".join(errors[:20]),
+                    warning=True,
+                )
+
+        job = ConvertJob(target, backup=str(backup))
+        worker = Worker(lambda: jobs.run_in_pool(job, folders, jobs.default_workers(len(folders))))
+        worker.results.connect(arrived)
+        self._start(worker, "Converting audio", len(folders), finished)
+
     def check_songs(self, records: Sequence[SongRecord] | None = None) -> None:
         """Look for mistakes in songs, the selected ones unless others are given."""
         records = list(records) if records is not None else self.selected_records()
@@ -2098,6 +2319,11 @@ class MainWindow(QMainWindow):
         urls = event.mimeData().urls()
         if urls:
             self.open_folder(Path(urls[0].toLocalFile()))
+
+
+def _data_size(size: int) -> str:
+    """A size as Explorer shows it, such as "1.5 GB"."""
+    return QLocale().formattedDataSize(size, 1, QLocale.DataSizeFormat.DataSizeTraditionalFormat)
 
 
 def _fix_line(problem: jobs.Problem, what: str, verb: str) -> str:

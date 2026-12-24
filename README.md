@@ -105,6 +105,15 @@ puts the PyPI version back.
     their problems again as soon as they are checked.
   - Resize images: album art to 512x512, backgrounds to 720p, 1080p or 1440p.
   - Replace album art or background.
+  - Convert audio: every audio file of the selected songs, preview and crowd too, to Opus
+    (48,000 Hz, 80 kbps by default, complexity 10) or Ogg Vorbis (quality 0 to 10, 10 by
+    default, at the file's own sample rate). Each file is decoded once, resampled once only
+    if Opus needs it, and encoded once, so as little quality as possible is lost, and a
+    long album is never held in memory whole. Files already in the chosen codec are left
+    alone, and so are other lossy files, such as MP3, unless you tick the box to convert
+    them too. Nothing moves in time, so charts stay in sync. A new name, such as
+    `song.wav` to `song.opus`, replaces the old file. Originals are kept in the backup, and
+    File ▸ Revert changes puts them back.
 
 - **Fix problems**: in the Check for mistakes window, select problems (or whole songs),
   right-click and choose Fix. Edit ▸ Settings chooses how each kind of mistake is fixed,
@@ -117,6 +126,10 @@ quit or open another folder. Files are written as soon as you confirm. To undo a
 image change or fix, use File ▸ Revert changes…, which puts the files back from the
 backup. It leaves alone any file that has changed since. Unsaved edits that you drop
 have no backup.
+
+File ▸ Clean up backup folder… deletes every backup to free disk space. It shows how much
+they take up and asks first, because saves made before then can no longer be reverted.
+Anything else in the folder is left alone.
 
 Only edit charts you are preparing for release. Games treat an edited copy of a released
 chart as a different song, with its own leaderboard.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from html import escape
 from pathlib import Path
 from typing import Final, Literal
 
@@ -44,6 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from backbeat.backups import Run
+from backbeat.convert import OPUS_RATE, Codec, Target
 from backbeat.fields import BY_KEY, FIELDS, GROUPS, OTHER_GROUP, can_write
 from backbeat.fields import label as field_label
 from backbeat.ignores import IssueKey
@@ -101,6 +103,7 @@ def confirm_irreversible(
     *,
     confirm: str,
     backup: Path | None,
+    warning: str | None = None,
 ) -> bool:
     """Ask before doing something that Edit > Undo cannot undo.
 
@@ -116,6 +119,7 @@ def confirm_irreversible(
         confirm: Text of the button that goes ahead.
         backup: Folder that originals will be copied to, or ``None`` if there
             is no copy, as when throwing away unsaved edits.
+        warning: Shown in red above the summary, in place of how to undo it.
 
     Returns:
         Whether to go ahead.
@@ -131,7 +135,14 @@ def confirm_irreversible(
             "This cannot be undone with Edit ▸ Undo. Original files will be copied to:\n"
             f"{backup}\nTo undo it later, use File ▸ Revert changes…"
         )
-    box.setInformativeText(f"{summary}\n\n{undo}")
+    if warning is None:
+        box.setInformativeText(f"{summary}\n\n{undo}")
+    else:
+        red = box.palette().brightText().color().name()  # Readable on dark and light.
+        details = escape(summary).replace("\n", "<br>")
+        box.setInformativeText(
+            f'<p style="color: {red}"><b>{escape(warning)}</b></p><p>{details}</p>'
+        )
     go = box.addButton(confirm, QMessageBox.ButtonRole.DestructiveRole)
     cancel = box.addButton(QMessageBox.StandardButton.Cancel)
     box.setDefaultButton(cancel)
@@ -428,6 +439,82 @@ class ImageDialog(QDialog):
         )
         if name:
             self.set_source(Path(name))
+
+
+class ConvertAudioDialog(QDialog):
+    """Options for converting songs' audio to another format."""
+
+    def __init__(self, parent: QWidget | None, songs: int, start: Target | None = None) -> None:
+        super().__init__(parent)
+        start = start or Target()
+        self.setWindowTitle("Convert audio")
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self._form = form
+        layout.addLayout(form)
+        self.codec = NoWheelComboBox()
+        self.codec.addItem("Opus (.opus)", "opus")
+        self.codec.addItem("Ogg Vorbis (.ogg)", "vorbis")
+        self.codec.setCurrentIndex(max(self.codec.findData(start.codec), 0))
+        form.addRow("Format:", self.codec)
+        self.bitrate = NoWheelSpinBox()
+        self.bitrate.setDecimals(0)
+        self.bitrate.setRange(32, 256)
+        self.bitrate.setSingleStep(16)
+        self.bitrate.setSuffix(" kbps")
+        self.bitrate.setValue(start.bitrate // 1000)
+        self.bitrate.setToolTip("For the whole file, every channel together")
+        form.addRow("Bitrate:", self.bitrate)
+        self.quality = NoWheelSpinBox()
+        self.quality.setDecimals(0)
+        self.quality.setRange(0, 10)
+        self.quality.setValue(start.quality)
+        self.quality.setToolTip("10 is the best, and the largest files")
+        form.addRow("Quality:", self.quality)
+        self.rate = QLabel()
+        form.addRow("Sample rate:", self.rate)
+        self.lossy = QCheckBox("Also convert files that are already lossy, such as MP3")
+        self.lossy.setToolTip(
+            "Each lossy encoding loses some quality, so these are left alone unless ticked"
+        )
+        layout.addWidget(self.lossy)
+        info = QLabel(
+            f"Converts every audio file in {_plural(songs, 'selected song')}, preview and "
+            "crowd too. Each file is decoded and encoded once, straight from the original. "
+            "Files already in the chosen format are left as they are. A file whose name "
+            "changes, such as song.wav to song.opus, replaces the old one, which is kept in "
+            "the backup."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.addButton("Review changes…", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.codec.currentIndexChanged.connect(self._show_options)
+        self._show_options()
+
+    def _show_options(self) -> None:
+        opus = self.codec.currentData() == "opus"
+        self._form.setRowVisible(self.bitrate, opus)
+        self._form.setRowVisible(self.quality, not opus)
+        self.rate.setText(
+            f"{OPUS_RATE:,} Hz, which Opus needs: other rates are resampled once. "
+            "Complexity 10, Opus's best."
+            if opus
+            else "Kept as it is, so nothing is resampled."
+        )
+
+    def target(self) -> Target:
+        """The format chosen."""
+        codec: Codec = "opus" if self.codec.currentData() == "opus" else "vorbis"
+        return Target(
+            codec,
+            bitrate=round(self.bitrate.value()) * 1000,
+            quality=round(self.quality.value()),
+            convert_lossy=self.lossy.isChecked(),
+        )
 
 
 class ExplicitDialog(QDialog):

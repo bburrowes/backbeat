@@ -6,15 +6,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import soundfile
 from conftest import Answers, open_pack, picture, snapshot, wait_idle
 from PIL import Image
 from PySide6.QtCore import QByteArray, QItemSelectionModel, QPoint, QSettings, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QHeaderView, QLabel, QLineEdit, QMenu
 
-from backbeat import jobs
+from backbeat import backups, jobs
 from backbeat.completion import KEY_ROLE, FieldCompleter
-from backbeat.dialogs import SettingsDialog, fix_label
+from backbeat.convert import Target
+from backbeat.dialogs import ConvertAudioDialog, ReviewDialog, SettingsDialog, fix_label
 from backbeat.inspector import MULT_COLUMN, TRACK_COLUMNS, ArtHeader
 from backbeat.rules import (
     HIGH_MULTIPLIER,
@@ -804,6 +806,57 @@ def test_the_errors_window_rescans_songs_at_once(
     assert {id(r.song) for r in dialog.rows if r.song is not charlie} == others
     assert [chart.parent.name for chart in spy.fed] == [charlie.folder.name]
     assert "Checked 6 songs" in dialog.summary.text()
+
+
+def test_converting_audio_asks_first_and_can_be_reverted(
+    qtbot: Any, window: MainWindow, pack: Path, answers: Answers
+) -> None:
+    from test_audio import tone
+
+    tone(pack / "A song" / "song.wav", 0.25, 1.0)  # Bravo.
+    tone(pack / "A song" / "crowd.wav", 0.1, 1.0)
+    open_pack(qtbot, window, pack)
+    bravo = by_name(window, "Bravo")
+    select(window, "Bravo")
+    menu = QMenu()
+    window._add_song_actions(menu)
+    assert window.convert_action in menu.actions() and window.convert_action.isEnabled()
+
+    def choose(dialog: Any) -> None:
+        if isinstance(dialog, ConvertAudioDialog):
+            assert dialog.target() == Target("opus", 80000)  # Opus at 80 kbps first.
+            assert not dialog.bitrate.isHidden() and dialog.quality.isHidden()
+
+    # Cancelled at the confirmation: nothing changes.
+    answers.before_dialog = choose
+    answers.confirm = False
+    window.convert_audio()
+    wait_idle(qtbot, window)
+    assert sorted(p.name for p in (pack / "A song").glob("*.wav")) == ["crowd.wav", "song.wav"]
+    assert not list((pack / "A song").glob("*.opus"))
+    review = next(d for d in answers.shown if isinstance(d, ReviewDialog))
+    assert (review.files, review.created) == (2, 2)  # Two removed, two made.
+    assert answers.asked[-1]["confirm"] == "Convert"
+
+    answers.confirm = True
+    answers.shown.clear()
+    window.convert_audio()
+    wait_idle(qtbot, window)
+    answers.before_dialog = None
+    assert sorted(p.name for p in (pack / "A song").glob("*.opus")) == ["crowd.opus", "song.opus"]
+    assert not list((pack / "A song").glob("*.wav"))
+    info = soundfile.info(str(pack / "A song" / "song.opus"))
+    assert (info.subtype, info.samplerate) == ("OPUS", 48000)
+    assert window.settings.value("convert/codec") == "opus"
+
+    # A save like any other: File ▸ Revert changes puts the WAV files back.
+    run = backups.runs(window.backup_folder)[0]
+    assert run.title.startswith("Convert audio to Opus")
+    window.revert_changes()  # The newest save is chosen first.
+    wait_idle(qtbot, window)
+    assert sorted(p.name for p in (pack / "A song").glob("*.wav")) == ["crowd.wav", "song.wav"]
+    assert not list((pack / "A song").glob("*.opus"))
+    assert bravo.audio_seconds is None or bravo.audio_seconds == pytest.approx(1.0, abs=0.01)
 
 
 def test_selected_songs_are_worked_out_first(

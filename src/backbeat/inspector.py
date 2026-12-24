@@ -484,6 +484,11 @@ class Inspector(QWidget):
             self.audio.set_folder(song.folder if song else None, _preview_start(song))
         self.refresh()
 
+    def reload_audio(self) -> None:
+        """Read the shown song's audio files again, because they changed."""
+        song = self._audio_song
+        self.audio.set_folder(song.folder if song else None, _preview_start(song))
+
     def refresh(self, *, images: bool = False) -> None:
         """Show changes to the same songs. Text being typed is kept.
 

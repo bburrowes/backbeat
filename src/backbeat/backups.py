@@ -12,7 +12,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Iterable, Sequence
+import re
+import shutil
+import stat
+import sys
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,7 +26,23 @@ from chartography.edit import FileEdit, backup_path
 
 MANIFEST: Final = "changes.json"
 
+# Names the window gives backup folders: the date and time, and a number if taken.
+_RUN_NAME: Final = re.compile(r"\d{4}-\d\d-\d\d \d\d-\d\d-\d\d( \(\d+\))?")
+
 Action = Literal["changed", "created", "removed"]
+
+
+def long_path(path: Path) -> Path:
+    """Allow paths over 260 characters on Windows, which song folders easily reach.
+
+    Backups reach it sooner, as they hold each song's full path.
+    """
+    full = str(path.resolve())
+    if sys.platform != "win32" or full.startswith("\\\\?\\"):
+        return path
+    if full.startswith("\\\\"):  # A shared folder on another computer.
+        return Path("\\\\?\\UNC" + full[1:])
+    return Path("\\\\?\\" + full)
 
 
 def digest(data: bytes | None) -> str | None:
@@ -125,6 +145,7 @@ def _exactly(path: Path) -> bytes | None:
     fix may have renamed it to.
     """
     try:
+        path = long_path(path.parent) / path.name  # Only the folder, to keep the name's case.
         if path.name not in os.listdir(path.parent):
             return None
         return path.read_bytes() if path.is_file() else None
@@ -141,7 +162,7 @@ def plan_revert(run: Run) -> list[Step]:
     steps = []
     for entry in run.entries:
         current = _exactly(entry.path)
-        original_copy = backup_path(run.folder, entry.path)
+        original_copy = long_path(backup_path(run.folder, entry.path))
         original = original_copy.read_bytes() if original_copy.is_file() else None
         if digest(current) != entry.after:
             why = "it has changed since" if current is not None else "it has been removed since"
@@ -162,6 +183,18 @@ def plan_revert(run: Run) -> list[Step]:
     return sorted(steps, key=lambda step: not (step.edit is not None and step.edit.removes))
 
 
+def _save(edit: FileEdit, backup: Path) -> None:
+    """Save an edit, even to a path over 260 characters, which ``FileEdit`` cannot read."""
+    path = long_path(edit.path.parent) / edit.path.name
+    if edit.before is not None and not edit.path.exists() and path.exists():
+        copy = long_path(backup_path(backup, edit.path))  # Where FileEdit.save would put it.
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes(edit.before)
+        FileEdit(path, edit.before, edit.after).save()
+    else:
+        edit.save(backup=backup)
+
+
 def revert(steps: Sequence[Step], backup: Path, title: str) -> list[tuple[Step, str | None]]:
     """Carry out a revert, backing up the files it changes. Gives each step's error, if any."""
     done: list[tuple[Step, str | None]] = []
@@ -170,10 +203,60 @@ def revert(steps: Sequence[Step], backup: Path, title: str) -> list[tuple[Step, 
         if step.edit is None:
             continue
         try:
-            step.edit.save(backup=backup)
+            _save(step.edit, backup)
             saved.append(Entry.of(step.edit))
             done.append((step, None))
         except Exception as error:  # Shown, and the other files are still reverted.
             done.append((step, str(error)))
     record(backup, title, saved)
     return done
+
+
+# --- Cleaning up
+
+
+def stored(root: Path) -> list[Path]:
+    """The backups in the backup folder, including any whose record is missing.
+
+    The folder can be any the person chose, so what else is in it is not listed:
+    only folders named as Backbeat names them, or holding a record of a save.
+    """
+    if not root.is_dir():
+        return []
+    recorded = {run.folder for run in runs(root)}
+    return sorted(
+        path
+        for path in root.iterdir()
+        if (path in recorded or _RUN_NAME.fullmatch(path.name))
+        and path.is_dir()
+        and not path.is_symlink()
+        and not path.is_junction()
+    )
+
+
+def size(folder: Path) -> int:
+    """Bytes in all the files below a folder."""
+    total = 0
+    for parent, _, names in os.walk(long_path(folder)):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(parent, name)).st_size
+            except OSError:  # Removed meanwhile.
+                continue
+    return total
+
+
+def delete(folder: Path) -> None:
+    """Delete one backup for good.
+
+    Raises:
+        OSError: If a file in it cannot be deleted, such as one that is open.
+    """
+
+    def writable(function: Callable[[str], object], name: str, error: BaseException) -> None:
+        if not isinstance(error, PermissionError):
+            raise error
+        os.chmod(name, stat.S_IWRITE)  # Copies of read-only files are read-only too.
+        function(name)
+
+    shutil.rmtree(long_path(folder), onexc=writable)
