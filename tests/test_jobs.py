@@ -89,6 +89,30 @@ def test_lyric_counts_tell_entries_syllables_and_words_apart(tmp_path: Path) -> 
     }
 
 
+def test_vocals_are_summarised_with_no_difficulty() -> None:
+    from chartography import Instrument, Song
+    from chartography.model import Metadata, TempoMap, VocalNote, VocalTrack
+
+    def part(instrument: Instrument, count: int) -> VocalTrack:
+        # Eighth notes at 120 BPM: four a second.
+        return VocalTrack(instrument, [VocalNote(n * 96, 48, 60, "la") for n in range(count)])
+
+    song = Song(
+        Metadata(),
+        TempoMap(192),
+        vocals={
+            Instrument.VOCALS: part(Instrument.VOCALS, 40),
+            Instrument.HARMONY_1: part(Instrument.HARMONY_1, 30),
+            Instrument.HARMONY_2: part(Instrument.HARMONY_2, 36),  # The busiest part.
+        },
+    )
+    stats = jobs.summarise(song)
+    assert stats.tracks == ()  # No instrument tracks, so nothing with a difficulty.
+    found = {v.instrument: (v.difficulty, v.notes, v.peak_nps) for v in stats.vocals}
+    assert found == {"Vocals": ("", 40, 4.0), "Harmonies": ("", 36, 4.0)}
+    assert stats.instruments == ("Vocals", "Harmonies")
+
+
 def test_names_and_times() -> None:
     assert jobs.pitch_name(60) == "C4" and jobs.pitch_name(84) == "C6"
     assert jobs.clock(61.5) == "1:01.500"

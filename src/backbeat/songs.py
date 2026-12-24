@@ -146,6 +146,8 @@ class SongStats:
 
     instruments: tuple[str, ...] = ()
     tracks: tuple[TrackSummary, ...] = ()
+    # Lead vocals and harmonies, which have no difficulties: see jobs.summarise.
+    vocals: tuple[TrackSummary, ...] = ()
     notes: int | None = None  # Most notes on any Expert track.
     peak_nps: float | None = None
     sections: int = 0
@@ -193,6 +195,8 @@ class SongRecord:
     errors: int | None = None
     warnings: int | None = None
     audio_seconds: float | None = None  # How long the audio lasts, once checked.
+    # Each audio file's name and codec, once checked, or None until then.
+    audio_formats: tuple[tuple[str, str], ...] | None = None
     # Average star power multiplier by instrument and difficulty, worked out in the
     # background, or read from the cache.
     multipliers: dict[tuple[str, str], float | None] = field(default_factory=dict)

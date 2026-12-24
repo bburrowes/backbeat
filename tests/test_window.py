@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import soundfile
 from conftest import Answers, open_pack, picture, snapshot, wait_idle
@@ -19,6 +20,7 @@ from backbeat.convert import Target
 from backbeat.dialogs import ConvertAudioDialog, ReviewDialog, SettingsDialog, fix_label
 from backbeat.inspector import MULT_COLUMN, TRACK_COLUMNS, ArtHeader
 from backbeat.rules import (
+    AUDIO_FORMAT,
     HIGH_MULTIPLIER,
     LATE_PREVIEW,
     LOW_MULTIPLIER,
@@ -27,8 +29,10 @@ from backbeat.rules import (
     SONG_LENGTH,
 )
 from backbeat.table import (
+    CHARTED_ROLE,
     COLUMN_IDS,
     COLUMNS,
+    DIFFICULTY_COLOURS,
     ERROR_ICON,
     ICON_ROLE,
     ICONS,
@@ -628,6 +632,58 @@ def test_analysis_fills_in_notes(qtbot: Any, window: MainWindow, pack: Path) -> 
     assert names(window)[-1] == "Echo"  # No notes, so blank.
 
 
+def test_charted_difficulties_are_drawn_for_each_instrument(
+    qtbot: Any, window: MainWindow, pack: Path
+) -> None:
+    chart = pack / "A song" / "notes.chart"  # Bravo: Expert guitar, and now Hard.
+    chart.write_bytes(chart.read_bytes() + b"[HardSingle]\n{\n  0 = N 0 0\n  192 = N 1 0\n}\n")
+    open_pack(qtbot, window, pack)
+    window.start_analysis()
+    qtbot.waitUntil(lambda: not window.analysing, timeout=60000)
+    bravo = by_name(window, "Bravo")
+    column = COLUMN_IDS["charted_guitar"]
+    # One for each instrument, hidden until chosen.
+    for name in ("charted_guitar", "charted_bass", "charted_drums", "charted_ghl_bass"):
+        assert window.table.isColumnHidden(COLUMN_IDS[name])
+    header = Qt.ItemDataRole.DisplayRole
+    assert window.model.headerData(column, Qt.Orientation.Horizontal, header) == "Guitar diffs"
+    # Vocals have note columns too, but no difficulties or star power to show.
+    for name in (
+        "notes_vocals",
+        "nps_vocals",
+        "notes_harmonies",
+        "nps_harmonies",
+        "diff_drums_real",
+    ):
+        assert window.table.isColumnHidden(COLUMN_IDS[name])
+    assert "charted_vocals" not in COLUMN_IDS and "sp_vocals" not in COLUMN_IDS
+
+    row = window.proxy.mapFromSource(window.model.index(window.model.row_of(bravo) or 0, 0)).row()
+    cell = window.proxy.index(row, column)
+    assert cell.data(CHARTED_ROLE) == (False, False, True, True)  # Easy, Medium, Hard, Expert.
+    assert cell.data() == "H X"  # Expert is X, so it is not taken for Easy.
+    assert cell.data(Qt.ItemDataRole.ToolTipRole) == (
+        "Guitar: Hard, Expert charted. Not charted: Easy, Medium"
+    )
+    assert window.proxy.index(row, COLUMN_IDS["charted_drums"]).data(CHARTED_ROLE) is None
+
+    # Drawn as badges: Hard red and Expert purple filled in, Easy and Medium not.
+    window.table.setColumnHidden(column, False)
+    window.table.setColumnWidth(column, 110)
+    window.table.scrollTo(cell)
+    rect = window.table.visualRect(cell)
+    image = window.table.viewport().grab(rect).toImage()
+    colours = {
+        image.pixelColor(x, y).name() for x in range(image.width()) for y in range(image.height())
+    }
+    for difficulty, filled in zip(DIFFICULTY_COLOURS, (False, False, True, True), strict=True):
+        assert (difficulty.name() in colours) == filled
+
+    # Sorted with the most difficulties first, and songs not charted on it last.
+    window.table.sortByColumn(column, Qt.SortOrder.DescendingOrder)
+    assert names(window)[0] == "Bravo" and names(window)[-1] == "Echo"
+
+
 def work_out_multipliers(qtbot: Any, window: MainWindow) -> None:
     window.start_multipliers()
     qtbot.waitUntil(lambda: not window.working_out_multipliers, timeout=60000)
@@ -857,6 +913,100 @@ def test_converting_audio_asks_first_and_can_be_reverted(
     assert sorted(p.name for p in (pack / "A song").glob("*.wav")) == ["crowd.wav", "song.wav"]
     assert not list((pack / "A song").glob("*.opus"))
     assert bravo.audio_seconds is None or bravo.audio_seconds == pytest.approx(1.0, abs=0.01)
+
+
+def test_clearing_audio_metadata_asks_first_and_keeps_the_audio(
+    qtbot: Any, window: MainWindow, pack: Path, answers: Answers
+) -> None:
+    path = pack / "A song" / "song.ogg"  # Bravo.
+    sound = 0.1 * np.random.default_rng(0).standard_normal((44100, 2))
+    with soundfile.SoundFile(str(path), "w", 44100, 2, format="OGG", subtype="VORBIS") as file:
+        file.title = "A title"
+        file.write(sound.astype("float32"))
+    before = soundfile.read(str(path), dtype="float32")[0]
+    original = path.read_bytes()
+    open_pack(qtbot, window, pack)
+    select(window, "Bravo")
+    menu = QMenu()
+    window._add_song_actions(menu)
+    assert window.clear_tags_action in menu.actions() and window.clear_tags_action.isEnabled()
+
+    answers.confirm = False  # Cancelled at the confirmation: nothing changes.
+    window.clear_audio_tags()
+    wait_idle(qtbot, window)
+    assert path.read_bytes() == original
+    assert answers.asked[-1]["confirm"] == "Clear"
+    review = next(d for d in answers.shown if isinstance(d, ReviewDialog))
+    assert review.files == 1
+
+    answers.confirm = True
+    window.clear_audio_tags()
+    wait_idle(qtbot, window)
+    with soundfile.SoundFile(str(path)) as file:
+        assert file.title == ""
+    assert np.array_equal(soundfile.read(str(path), dtype="float32")[0], before)
+    assert backups.runs(window.backup_folder)[0].title == "Clear audio metadata"
+
+    answers.told.clear()  # Nothing left to clear: it says so, and asks nothing.
+    window.clear_audio_tags()
+    wait_idle(qtbot, window)
+    assert answers.told and "No audio files have metadata" in answers.told[-1][1]
+
+
+def test_audio_in_other_formats_is_flagged(
+    qtbot: Any, window: MainWindow, pack: Path, answers: Answers
+) -> None:
+    folder = pack / "A song"  # Bravo.
+    sound = (0.1 * np.random.default_rng(0).standard_normal((48000, 2))).astype("float32")
+    soundfile.write(str(folder / "song.ogg"), sound, 48000, format="OGG", subtype="OPUS")
+    soundfile.write(str(folder / "guitar.wav"), sound, 48000)
+    soundfile.write(str(folder / "drums.mp3"), sound, 48000, format="MP3")
+    open_pack(qtbot, window, pack)
+    window.start_analysis()
+    qtbot.waitUntil(lambda: not window.analysing, timeout=60000)
+    bravo = by_name(window, "Bravo")
+    assert dict(bravo.audio_formats or ()) == {
+        "drums.mp3": "mp3",
+        "guitar.wav": "wav",
+        "song.ogg": "opus",  # Read from the file: an .ogg holding Opus is Opus.
+    }
+
+    window.check_songs([bravo])
+    wait_idle(qtbot, window)
+    dialog = window._problems
+    assert dialog is not None
+
+    def flagged() -> dict[str, str]:
+        return {
+            r.source: r.severity for r in dialog.rows if r.code == AUDIO_FORMAT and not r.ignored
+        }
+
+    assert flagged() == {"drums.mp3": "Warning", "guitar.wav": "Warning"}
+    row = next(r for r in dialog.rows if r.source == "drums.mp3")
+    assert "drums.mp3 is MP3" in row.message and "(Opus, Ogg Vorbis)" in row.message
+    assert fix_label(AUDIO_FORMAT, window.fix_choices()) == "No"
+    warnings = bravo.warnings or 0
+
+    window.set_ignored([row], True)  # One file at a time.
+    assert flagged() == {"guitar.wav": "Warning"} and bravo.warnings == warnings - 1
+
+    # Allowed in Settings, WAV is fine; the severity of the rest can change.
+    def choose(settings: Any) -> None:
+        if isinstance(settings, SettingsDialog):
+            settings.audio_boxes["wav"].setChecked(True)
+            settings.audio_severity.setCurrentIndex(settings.audio_severity.findData("Error"))
+
+    answers.before_dialog = choose
+    window.open_settings()
+    answers.before_dialog = None
+    assert window.rules.audio_allowed == {"opus", "vorbis", "wav"}
+    assert window.read_rules() == window.rules
+    assert flagged() == {}
+    window.set_ignored([row], False)
+    assert flagged() == {"drums.mp3": "Error"}
+
+    window.save_rules(replace(window.rules, audio_severity=OFF))
+    assert flagged() == {}
 
 
 def test_selected_songs_are_worked_out_first(

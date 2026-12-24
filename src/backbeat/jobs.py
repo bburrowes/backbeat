@@ -43,7 +43,7 @@ from chartography.model import (
 from chartography.model.enums import InstrumentFamily
 from chartography.viz import render_path
 
-from backbeat.audio import length, song_audio
+from backbeat.audio import audio_formats, length, song_audio
 from backbeat.backups import Action, Entry, digest
 from backbeat.rules import SONG_LENGTH, Found
 from backbeat.songs import SongStats, TrackSummary
@@ -205,6 +205,7 @@ class Analysis:
     error: str | None  # Why not.
     found: tuple[Found, ...]  # Each mistake's severity, code, source and tick, as reported.
     audio_seconds: float | None = None  # How long the longest audio file lasts.
+    audio_formats: tuple[tuple[str, str], ...] = ()  # Each audio file's name and codec.
 
     @property
     def errors(self) -> int:
@@ -231,10 +232,11 @@ def analyse(chart: Path) -> Analysis:
     )
     # From the files' headers, for comparing with song_length.
     seconds = length(song_audio(chart.parent)) or None
+    formats = audio_formats(chart.parent)
     try:
-        return Analysis(summarise(load(chart)), None, found, seconds)
+        return Analysis(summarise(load(chart)), None, found, seconds, formats)
     except Exception as error:  # The mistakes are still worth having.
-        return Analysis(None, describe(error), found, seconds)
+        return Analysis(None, describe(error), found, seconds, formats)
 
 
 def instrument_name(instrument: Instrument) -> str:
@@ -826,6 +828,7 @@ def summarise(song: Song) -> SongStats:
                 stats.solos,
             )
         )
+    vocals = _vocal_summaries(song)
     charted = [key.instrument for key, track in song.tracks.items() if track.notes]
     charted += [instrument for instrument, vocals in song.vocals.items() if vocals.notes]
     names = [instrument_name(i) for i in sorted(set(charted), key=order.index)]
@@ -835,12 +838,44 @@ def summarise(song: Song) -> SongStats:
     return SongStats(
         instruments=tuple(dict.fromkeys(names)),
         tracks=tuple(tracks),
+        vocals=vocals,
         notes=max(expert_notes, default=None),
         peak_nps=max(expert_nps, default=None),
         sections=len(song.sections),
         has_lyrics=bool(song.lyrics),
         chart_seconds=None if last is None else song.tempo_map.tick_to_seconds(last),
         problems=tuple(f"{p.severity.name.title()}: {p.message}" for p in song.diagnostics[:50]),
+    )
+
+
+def _vocal_summaries(song: Song) -> tuple[TrackSummary, ...]:
+    """Lead vocals and harmonies, with no difficulty, as charts have none for vocals.
+
+    The harmony parts are sung together, so Harmonies are the busiest part: the
+    most notes, and the highest peak, of any one of them.
+    """
+    found: dict[str, list[TrackSummary]] = {}
+    for instrument, part in song.vocals.items():
+        if not part.notes:
+            continue
+        curve = nps_curve(part, song.tempo_map)  # Vocals too, from chartography 0.1.2.
+        counts = vocal_stats(part)
+        seconds = song.tempo_map.tick_to_seconds
+        span = seconds(part.notes[-1].tick) - seconds(part.notes[0].tick)
+        name = instrument_name(instrument)
+        found.setdefault(name, []).append(
+            TrackSummary(
+                name,
+                "",
+                counts.notes,
+                max((nps for _, nps in curve), default=0.0),
+                round(counts.notes / span, 1) if span > 0 else 0.0,
+                counts.star_power_phrases,
+                0,
+            )
+        )
+    return tuple(
+        max(parts, key=lambda part: (part.notes, part.peak_nps)) for parts in found.values()
     )
 
 

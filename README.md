@@ -20,7 +20,7 @@ uv run backbeat                 # opens the last folder used
 uv run backbeat "D:/My pack"    # or a folder of your choice
 ```
 
-uv installs chartography from PyPI (`chartography[viz]>=0.1.1`). To try changes to a local
+uv installs chartography from PyPI (`chartography[viz]>=0.1.2`). To try changes to a local
 copy of chartography first, run `uv pip install -e ../chartography`; the next `uv sync`
 puts the PyPI version back.
 
@@ -28,8 +28,14 @@ puts the PyPI version back.
 
 - **Open a folder** with Ctrl+O, or drag it onto the window. Every song below it is
   listed. Instruments fill in while the notes are read, as do each instrument's Expert
-  note count and peak NPS, in columns such as Guitar notes and Drums NPS. Those are
-  hidden at first: right-click a header to show them.
+  note count and peak NPS, in columns such as Guitar notes and Drums NPS. Vocals and
+  Harmonies have them too; harmonies count their busiest part, as the parts are sung
+  together. Those are hidden at first: right-click a header to show them.
+- **Charted difficulties**: a column for each instrument, such as Guitar diffs, shows
+  four badges, E M H X for Easy, Medium, Hard and Expert. A charted difficulty is filled in
+  its colour, and a missing one is a faint outline; the cell is blank if the instrument is
+  not charted at all. Hover for the list. Sorting puts songs with the most difficulties
+  first. Hidden at first: right-click a header to show them.
 - **Star power**: every song's average SP multiplier, for every instrument and
   difficulty, is worked out in the background after a scan. Selected songs go first.
   Expert's appear in the Guitar SP, Bass SP and Drums SP columns; others are in the
@@ -48,6 +54,10 @@ puts the PyPI version back.
 - **Late preview**: a `preview_start_time` less than 30 seconds before the end of the
   song is a warning, because the preview in game ends early. Songs 30 seconds long or
   less are not flagged. The time and the severity are under Edit ▸ Settings ▸ Checks.
+- **Audio formats**: an audio file that is not Opus or Ogg Vorbis is a warning, one issue
+  per file, so each can be ignored apart. The format is read from the file itself, so an
+  `.ogg` file holding Opus counts as Opus. Which formats are allowed, and the severity, are
+  under Edit ▸ Settings ▸ Checks. Songs ▸ Convert audio can convert the others.
 - **Required fields**: choose under Edit ▸ Settings ▸ Required fields which `song.ini`
   fields every song must have, and whether a missing or blank one is an error or a
   warning. Any other key can be added there too. Nothing is required until you choose.
@@ -114,6 +124,13 @@ puts the PyPI version back.
     them too. Nothing moves in time, so charts stay in sync. A new name, such as
     `song.wav` to `song.opus`, replaces the old file. Originals are kept in the backup, and
     File ▸ Revert changes puts them back.
+  - Clear audio metadata: removes tags and pictures from every audio file of the selected
+    songs. Nothing is decoded or encoded: the audio's bytes are copied exactly, so no
+    quality is lost. Ogg Vorbis and Opus lose every comment, pictures included, and keep
+    only the encoder's name, which the format needs. MP3 loses its ID3v1, ID3v2, APE and
+    Lyrics3 tags, WAV its tag chunks (LIST INFO, id3, bext and the like), and FLAC its
+    Vorbis comments and pictures. A file in a layout Backbeat does not understand is left
+    alone, and the review says why. Originals are kept in the backup.
 
 - **Fix problems**: in the Check for mistakes window, select problems (or whole songs),
   right-click and choose Fix. Edit ▸ Settings chooses how each kind of mistake is fixed,

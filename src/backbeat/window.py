@@ -70,6 +70,7 @@ from backbeat import backups, jobs, paths
 from backbeat.audio import (
     SYSTEM_DEFAULT,
     StreamFactory,
+    audio_formats,
     length,
     output_devices,
     song_audio,
@@ -101,6 +102,7 @@ from backbeat.inspector import Change, Inspector
 from backbeat.paths import data_folder
 from backbeat.player import DEFAULT_VOLUME
 from backbeat.rules import (
+    AUDIO_FORMATS,
     DEFAULT,
     OWN_CHECKS,
     OWN_FIXES,
@@ -123,6 +125,7 @@ from backbeat.table import (
     Thumbnails,
     column_name,
 )
+from backbeat.tags import StripJob, Stripped
 from backbeat.theme import apply_theme
 from backbeat.workers import Worker
 
@@ -407,6 +410,12 @@ class MainWindow(QMainWindow):
             self.convert_audio,
             tip="Convert the selected songs' audio to Opus or Ogg Vorbis",
         )
+        self.clear_tags_action = a(
+            "C&lear audio metadata…",
+            self.clear_audio_tags,
+            tip="Remove tags and pictures from the selected songs' audio files. The audio "
+            "itself is not changed",
+        )
         self.reveal_action = a("Open song &folder", self.reveal_selected, "Ctrl+E")
         self.rescan_selected_action = a(
             "Rescan &selected songs",
@@ -483,7 +492,7 @@ class MainWindow(QMainWindow):
         menu.addActions([self.explicit_action, self.check_action, self.rescan_selected_action])
         menu.addSeparator()
         menu.addActions([self.resize_action, self.album_action, self.background_action])
-        menu.addAction(self.convert_action)
+        menu.addActions([self.convert_action, self.clear_tags_action])
         menu.addSeparator()
         menu.addActions([self.add_field_action, self.discard_action, self.reveal_action])
 
@@ -908,6 +917,7 @@ class MainWindow(QMainWindow):
             self.check_action,
             self.rescan_selected_action,
             self.convert_action,
+            self.clear_tags_action,
         ):
             action.setEnabled(bool(selected) and not busy)
         self.add_field_action.setEnabled(bool(selected))
@@ -1304,6 +1314,7 @@ class MainWindow(QMainWindow):
             if record.album_art is not None:
                 self.thumbnails.forget(record.album_art)
             record.audio_seconds = None  # The audio may have changed too.
+            record.audio_formats = None
             record.analysis_error = None
         self.songs_changed(records)
         self.inspector.refresh(images=True)
@@ -1419,6 +1430,7 @@ class MainWindow(QMainWindow):
                 else:
                     record.found = result.found
                     record.audio_seconds = result.audio_seconds
+                    record.audio_formats = result.audio_formats
                     if result.stats is not None:
                         record.stats, record.analysis_error = result.stats, None
                     elif record.scan_error is None:
@@ -1779,6 +1791,108 @@ class MainWindow(QMainWindow):
         worker.results.connect(planned.extend)
         self._start(worker, "Looking at audio", len(by_folder), reviewed)
 
+    def clear_audio_tags(self) -> None:
+        """Remove the metadata from the selected songs' audio, after review and confirmation.
+
+        The audio itself is copied as it is, so no quality is lost.
+        """
+        records = self.selected_records()
+        if not records or not self._ensure_idle():
+            return
+        title = "Clear audio metadata"
+        by_folder = {record.folder: record for record in records}
+        planned: list[tuple[Path, Stripped | BaseException]] = []
+
+        def reviewed(worker: Worker) -> None:
+            if worker.cancelled:
+                return
+            items = []
+            for folder, result in planned:
+                record = by_folder[folder]
+                if isinstance(result, BaseException):
+                    items.append(ReviewItem(record.title(), error=jobs.describe(result)))
+                    continue
+                changing = [s for s in result.steps if s.removed and s.skip is None]
+                left = [s.describe() for s in result.steps if s.skip is not None]
+                if changing or left:
+                    items.append(
+                        ReviewItem(
+                            record.title(),
+                            [s.describe() for s in changing],
+                            files=len(changing),
+                            groups=[("Left alone", left)] if left else [],
+                        )
+                    )
+            if not any(item.files for item in items):
+                reasons = [line for item in items for _, lines in item.groups for line in lines]
+                self.inform(
+                    title,
+                    "No audio files have metadata to remove."
+                    + ("\n\n" + "\n".join(reasons[:20]) if reasons else ""),
+                )
+                return
+            review = ReviewDialog(self, title, items, accept="Clear…")
+            if not self.run_dialog(review):
+                return
+            backup = self.new_backup_folder()
+            summary = files_summary(review.songs, review.files, review.created)
+            summary += " The audio itself is copied as it is, so no quality is lost."
+            if not confirm_irreversible(self, f"{title}?", summary, confirm="Clear", backup=backup):
+                return
+            folders = [
+                folder
+                for folder, result in planned
+                if not isinstance(result, BaseException)
+                and any(s.removed and s.skip is None for s in result.steps)
+            ]
+            self._apply_strip(folders, by_folder, backup, title)
+
+        worker = Worker(
+            lambda: jobs.run_in_pool(
+                StripJob(), list(by_folder), jobs.default_workers(len(by_folder))
+            )
+        )
+        worker.results.connect(planned.extend)
+        self._start(worker, "Looking at audio", len(by_folder), reviewed)
+
+    def _apply_strip(
+        self, folders: list[Path], by_folder: dict[Path, SongRecord], backup: Path, title: str
+    ) -> None:
+        self.inspector.audio.stop()  # Windows will not replace a file that is open.
+        errors: list[str] = []
+        changed = 0
+
+        def arrived(batch: list[tuple[Path, Stripped | BaseException]]) -> None:
+            nonlocal changed
+            records = []
+            for folder, result in batch:
+                record = by_folder[folder]
+                if isinstance(result, BaseException):
+                    errors.append(f"{record.title()}: {jobs.describe(result)}")
+                else:
+                    backups.record(backup, title, result.entries)
+                    changed += len(result.entries)
+                    errors.extend(f"{record.title()}: {error}" for error in result.errors)
+                records.append(record)
+            self.songs_changed(records)
+
+        def finished(_worker: Worker) -> None:
+            self.inspector.reload_audio()
+            self.statusBar().showMessage(
+                f"{title}: {changed:,} files cleared. Originals are in {backup}", 10000
+            )
+            if errors:
+                self.inform(
+                    title,
+                    f"{len(errors):,} files were not changed:\n\n" + "\n".join(errors[:20]),
+                    warning=True,
+                )
+
+        job = StripJob(backup=str(backup))
+        worker = Worker(lambda: jobs.run_in_pool(job, folders, jobs.default_workers(len(folders))))
+        worker.results.connect(arrived)
+        self._start(worker, "Clearing audio metadata", len(folders), finished)
+
     def _apply_conversion(
         self,
         target: Target,
@@ -1804,6 +1918,7 @@ class MainWindow(QMainWindow):
                     errors.extend(f"{record.title()}: {error}" for error in result.errors)
                 record.reload()
                 record.audio_seconds = None  # Read again from the new files.
+                record.audio_formats = None
                 records.append(record)
             self.songs_changed(records)
 
@@ -1876,7 +1991,9 @@ class MainWindow(QMainWindow):
         ]
         if record.audio_seconds is None:  # Not checked in the background yet.
             record.audio_seconds = length(song_audio(record.folder)) or None
-        for own in rules.song_problems(record.value, record.audio_seconds):
+        if record.audio_formats is None:
+            record.audio_formats = audio_formats(record.folder)
+        for own in rules.song_problems(record.value, record.audio_seconds, record.audio_formats):
             multipliers.append(
                 ProblemRow(
                     record,
@@ -1982,7 +2099,24 @@ class MainWindow(QMainWindow):
                 self.settings.value("checks/preview_severity", default.preview_severity)
             ),
             required=self._read_required(),
+            audio_allowed=self._read_audio_allowed(default.audio_allowed),
+            audio_severity=str(
+                self.settings.value("checks/audio_severity", default.audio_severity)
+            ),
         )
+
+    def _read_audio_allowed(self, default: frozenset[str]) -> frozenset[str]:
+        """The allowed audio formats from Settings, kept as a JSON list: ``["opus"]``."""
+        saved = self.settings.value("checks/audio_allowed")
+        if saved is None:
+            return default
+        try:
+            codecs = json.loads(str(saved))
+        except ValueError:
+            return default
+        if not isinstance(codecs, list):
+            return default
+        return frozenset(str(codec) for codec in codecs if codec in AUDIO_FORMATS)
 
     def _read_required(self) -> dict[str, str]:
         """The required fields from Settings, kept as JSON: ``{"album": "Error"}``."""
@@ -2010,6 +2144,8 @@ class MainWindow(QMainWindow):
         self.settings.setValue("checks/preview_seconds", rules.preview_seconds)
         self.settings.setValue("checks/preview_severity", rules.preview_severity)
         self.settings.setValue("checks/required", json.dumps(dict(rules.required)))
+        self.settings.setValue("checks/audio_allowed", json.dumps(sorted(rules.audio_allowed)))
+        self.settings.setValue("checks/audio_severity", rules.audio_severity)
         self.rules = rules
         self._recount(self.model.records)
         self.model.refresh(self.model.records)
@@ -2028,6 +2164,7 @@ class MainWindow(QMainWindow):
                 record.value,
                 record.audio_seconds,
                 self.ignores.of(record.folder),
+                record.audio_formats or (),
             )
             record.errors, record.warnings = counts if counts is not None else (None, None)
 

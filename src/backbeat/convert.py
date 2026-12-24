@@ -35,18 +35,12 @@ import numpy as np
 import soundfile
 from chartography.edit.files import backup_path
 
-from backbeat.audio import AUDIO_TYPES
+from backbeat.audio import AUDIO_TYPES, codec_of
 from backbeat.backups import Entry, long_path
+from backbeat.rules import AUDIO_FORMATS as NAMES
 
 Codec = Literal["opus", "vorbis"]
 
-NAMES: Final = {
-    "opus": "Opus",
-    "vorbis": "Ogg Vorbis",
-    "mp3": "MP3",
-    "wav": "WAV",
-    "flac": "FLAC",
-}
 LOSSLESS: Final = frozenset({"wav", "flac"})
 EXTENSIONS: Final[dict[str, str]] = {"opus": ".opus", "vorbis": ".ogg"}
 OPUS_RATE: Final = 48000
@@ -105,13 +99,6 @@ class Target:
             per_channel = self.bitrate / max(channels, 1)
             return min(max(1.0 - (per_channel - 6000) / 250000, 0.0), 1.0)
         return min(max(1.0 - self.quality / 10, 0.0), 1.0)
-
-
-def codec_of(info: soundfile._SoundFileInfo) -> str:
-    """The codec of an audio file, from its contents rather than its name."""
-    if info.format == "OGG":
-        return str(info.subtype).lower()  # opus or vorbis
-    return str(info.format).lower()  # wav, flac, mp3...
 
 
 @dataclass(frozen=True, slots=True)

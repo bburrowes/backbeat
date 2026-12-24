@@ -51,6 +51,7 @@ from backbeat.fields import label as field_label
 from backbeat.ignores import IssueKey
 from backbeat.jobs import PathDrawing, timestamp
 from backbeat.rules import (
+    AUDIO_FORMATS,
     DEFAULT,
     OFF,
     OWN_CHECKS,
@@ -730,6 +731,29 @@ class SettingsDialog(QDialog):
         self.preview_severity.setCurrentIndex(max(index, 0))
         form.addRow("Flag as", self.preview_severity)
 
+        form.addRow(QLabel("<b>Audio formats</b>"))
+        note = QLabel(
+            "Audio files in a format not ticked are flagged, one issue per file. The format "
+            "is read from the file itself, so an .ogg file holding Opus counts as Opus."
+        )
+        note.setWordWrap(True)
+        form.addRow(note)
+        self.audio_boxes: dict[str, QCheckBox] = {}
+        row = QHBoxLayout()
+        for codec, name in AUDIO_FORMATS.items():
+            tick = QCheckBox(name)
+            tick.setChecked(codec in rules.audio_allowed)
+            row.addWidget(tick)
+            self.audio_boxes[codec] = tick
+        row.addStretch(1)
+        form.addRow("Allowed", row)
+        self.audio_severity = NoWheelComboBox()
+        for value, text in CHECK_OPTIONS[1:]:
+            self.audio_severity.addItem(text, value)
+        index = self.audio_severity.findData(rules.audio_severity)
+        self.audio_severity.setCurrentIndex(max(index, 0))
+        form.addRow("Flag others as", self.audio_severity)
+
         form.addRow(QLabel("<b>chartography's own checks</b>"))
         note = QLabel("Default is how chartography reports each one.")
         note.setStyleSheet("color: gray")
@@ -825,6 +849,8 @@ class SettingsDialog(QDialog):
             length_severity=str(self.length_severity.currentData()),
             preview_seconds=float(round(self.preview_seconds.value())),
             preview_severity=str(self.preview_severity.currentData()),
+            audio_allowed=frozenset(c for c, box in self.audio_boxes.items() if box.isChecked()),
+            audio_severity=str(self.audio_severity.currentData()),
             required={
                 key: str(box.currentData())
                 for key, box in self.required_boxes.items()

@@ -44,13 +44,22 @@ SONG_LENGTH: Final = "song-length-mismatch"
 LENGTH_SOURCE: Final = "song.ini"  # Where a song_length mismatch is said to be.
 LATE_PREVIEW: Final = "late-preview"
 MISSING_FIELD: Final = "missing-field"
+AUDIO_FORMAT: Final = "audio-format"
+AUDIO_FORMATS: Final = {
+    "opus": "Opus",
+    "vorbis": "Ogg Vorbis",
+    "mp3": "MP3",
+    "wav": "WAV",
+    "flac": "FLAC",
+}
+"""Audio codecs, by the name ``audio.codec_of`` gives, with names for people."""
 REQUIRED_SEVERITIES: Final = ("Error", "Warning")
 """How a missing required field can be flagged."""
 
 Found = tuple[str, str, str, int | None]
 """A problem from the check: its severity, code, source and tick."""
 BACKBEAT_CODES: Final = frozenset(
-    {LOW_MULTIPLIER, HIGH_MULTIPLIER, SONG_LENGTH, LATE_PREVIEW, MISSING_FIELD}
+    {LOW_MULTIPLIER, HIGH_MULTIPLIER, SONG_LENGTH, LATE_PREVIEW, MISSING_FIELD, AUDIO_FORMAT}
 )
 """Checks Backbeat makes itself. Only ``OWN_FIXES`` can be fixed."""
 
@@ -155,8 +164,34 @@ class MissingField:
         return f"song.ini has no value for {self.key}, which is required"
 
 
-SongProblem = LengthProblem | PreviewProblem | MissingField
-"""A mistake Backbeat finds in a song's ``song.ini`` values."""
+@dataclass(frozen=True, slots=True)
+class FormatProblem:
+    """An audio file in a format the person does not allow."""
+
+    file: str
+    codec: str
+    allowed: tuple[str, ...]
+    severity: str = "Warning"
+    code: str = AUDIO_FORMAT
+
+    @property
+    def source(self) -> str:
+        """The file. Each is its own issue, to ignore apart."""
+        return self.file
+
+    @property
+    def message(self) -> str:
+        """What is wrong, for people."""
+        name = AUDIO_FORMATS.get(self.codec, self.codec.upper())
+        allowed = ", ".join(AUDIO_FORMATS.get(c, c) for c in self.allowed) or "none"
+        return (
+            f"{self.file} is {name}, which is not an allowed format ({allowed}). "
+            "Songs ▸ Convert audio can convert it"
+        )
+
+
+SongProblem = LengthProblem | PreviewProblem | MissingField | FormatProblem
+"""A mistake Backbeat finds in a song's values or files."""
 
 
 OWN_CHECKS: Final = {
@@ -220,6 +255,8 @@ class Rules:
         preview_severity: ``OFF`` or one of ``SEVERITIES``.
         required: Fields that must have a value in ``song.ini``, each with how
             to flag it when it is missing or blank: ``Error`` or ``Warning``.
+        audio_allowed: Audio codecs that are not flagged, from ``AUDIO_FORMATS``.
+        audio_severity: How others are flagged: ``OFF`` or one of ``SEVERITIES``.
 
     Example:
         >>> Rules(severities={"unknown-note": OFF}).severity("unknown-note", "Warning") is None
@@ -235,6 +272,29 @@ class Rules:
     preview_seconds: float = 30.0
     preview_severity: str = "Warning"
     required: Mapping[str, str] = field(default_factory=dict)
+    audio_allowed: frozenset[str] = frozenset({"opus", "vorbis"})
+    audio_severity: str = "Warning"
+
+    def format_problems(self, formats: Iterable[tuple[str, str]]) -> list[FormatProblem]:
+        """Audio files in a format that is not allowed.
+
+        Args:
+            formats: Each audio file's name and codec, as ``audio.audio_formats`` gives.
+
+        >>> found = Rules().format_problems([("song.opus", "opus"), ("drums.mp3", "mp3")])
+        >>> [(p.file, p.severity) for p in found]
+        [('drums.mp3', 'Warning')]
+        >>> found[0].message
+        'drums.mp3 is MP3, which is not an allowed format (Opus, Ogg Vorbis). Songs ▸ Convert audio can convert it'
+        """  # noqa: E501
+        if self.audio_severity == OFF:
+            return []
+        allowed = tuple(c for c in AUDIO_FORMATS if c in self.audio_allowed)
+        return [
+            FormatProblem(name, codec, allowed, self.audio_severity)
+            for name, codec in formats
+            if codec not in self.audio_allowed
+        ]
 
     def missing_fields(self, value: Callable[[str], str | None]) -> list[MissingField]:
         """Required fields without a value.
@@ -254,13 +314,17 @@ class Rules:
         ]
 
     def song_problems(
-        self, value: Callable[[str], str | None], audio_seconds: float | None
+        self,
+        value: Callable[[str], str | None],
+        audio_seconds: float | None,
+        formats: Iterable[tuple[str, str]] = (),
     ) -> list[SongProblem]:
-        """Every mistake Backbeat finds in a song's ``song.ini`` values itself.
+        """Every mistake Backbeat finds in a song's ``song.ini`` values and audio itself.
 
         Args:
             value: A song's value for a key, as it will be saved, or ``None``.
             audio_seconds: How long its longest audio file lasts, if known.
+            formats: Each audio file's name and codec, once known.
 
         >>> values = {"song_length": "185000", "preview_start_time": "170000"}
         >>> [p.code for p in Rules(required={"name": "Error"}).song_problems(values.get, None)]
@@ -275,6 +339,7 @@ class Rules:
         if preview is not None:
             found.append(preview)
         found += self.missing_fields(value)
+        found += self.format_problems(formats)
         return found
 
     def preview_problem(
@@ -401,6 +466,7 @@ class Rules:
         value: Callable[[str], str | None] = lambda _key: None,
         audio_seconds: float | None = None,
         ignored: Collection[IssueKey] = frozenset(),
+        formats: Iterable[tuple[str, str]] = (),
     ) -> tuple[int, int] | None:
         """Errors and warnings in a song, with the person's choices applied.
 
@@ -412,6 +478,7 @@ class Rules:
             audio_seconds: How long its audio lasts, if known.
             ignored: Issues the person chose to ignore in this song, which do
                 not count: see ``ignores``.
+            formats: Each audio file's name and codec, once known.
 
         Returns:
             The counts, or ``None`` if the song is not checked and none of
@@ -442,7 +509,7 @@ class Rules:
         ]
         severities += [
             p.severity
-            for p in self.song_problems(value, audio_seconds)
+            for p in self.song_problems(value, audio_seconds, formats)
             if (p.code, p.source, None) not in ignored
         ]
         if found is None and not severities:

@@ -40,6 +40,35 @@ def song_audio(folder: Path) -> list[Path]:
     )
 
 
+def codec_of(info: Any) -> str:
+    """An audio file's codec, from its contents rather than its name: ``opus``,
+    ``vorbis``, ``mp3``, ``wav``, ``flac``..."""
+    if info.format == "OGG":
+        return str(info.subtype).lower()  # opus or vorbis
+    return str(info.format).lower()
+
+
+def audio_formats(folder: Path) -> tuple[tuple[str, str], ...]:
+    """Each audio file in a folder, preview and crowd too, with its codec.
+
+    Files that cannot be read are left out: other checks report them.
+    """
+    try:
+        files = sorted(
+            (p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_TYPES),
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        return ()
+    found = []
+    for path in files:
+        try:
+            found.append((path.name, codec_of(soundfile.info(str(path)))))
+        except (RuntimeError, OSError):
+            continue
+    return tuple(found)
+
+
 def length(paths: Sequence[Path]) -> float:
     """Seconds the longest file lasts, read from the files' headers only."""
     longest = 0.0

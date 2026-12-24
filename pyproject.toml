@@ -8,7 +8,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Bryan Burrowes" }]
 dependencies = [
-    "chartography[viz]>=0.1.1",
+    "chartography[viz]>=0.1.2",
     "numpy>=2.5.5",
     "pyside6-essentials>=6.12.1",
     "sounddevice>=0.5.6",

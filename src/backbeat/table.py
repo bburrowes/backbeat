@@ -13,6 +13,7 @@ from PySide6.QtCore import (
     QModelIndex,
     QObject,
     QPersistentModelIndex,
+    QRectF,
     QRunnable,
     QSortFilterProxyModel,
     Qt,
@@ -27,6 +28,7 @@ from PySide6.QtGui import (
     QImageReader,
     QPainter,
     QPalette,
+    QPen,
     QPixmap,
     QTextDocument,
 )
@@ -49,6 +51,13 @@ RICH_ROLE: Final = Qt.ItemDataRole.UserRole + 3  # The text as HTML, if it has t
 ICON_ROLE: Final = Qt.ItemDataRole.UserRole + 4  # A difficulty icon: its folder and name.
 ICON_HEIGHT: Final = 30  # Pixels, for difficulty icons in the list.
 ICON_ASPECT: Final = 166 / 301  # Height over width of the icons.
+CHARTED_ROLE: Final = Qt.ItemDataRole.UserRole + 5  # Which difficulties have notes.
+DIFFICULTY_COLOURS: Final = (
+    QColor(60, 180, 75),  # Easy: green.
+    QColor(230, 190, 30),  # Medium: yellow.
+    QColor(225, 60, 60),  # Hard: red.
+    QColor(150, 90, 220),  # Expert: purple.
+)
 
 THUMB: Final = 40
 STAGED_COLOUR: Final = QColor(255, 176, 32, 70)
@@ -116,6 +125,7 @@ class Column:
     visible: bool = True
     raw: Callable[[SongRecord], str] | None = None  # Text with its tags, to draw them.
     icons: str | None = None  # Folder of difficulty icons, for a rating column.
+    charted: str | None = None  # Instrument whose charted difficulties are drawn.
 
 
 def _ini(key: str, title: str | None = None, width: int = 160, visible: bool = True) -> Column:
@@ -219,19 +229,23 @@ INSTRUMENT_COLUMNS: Final = (
 )
 """Instruments with a column each, by their name in ``SongStats`` and for headers."""
 
+VOCAL_COLUMNS: Final = (("Vocals", "Vocals"), ("Harmonies", "Harmonies"))
+"""Vocal parts with note columns. They have no difficulties or star power multiplier."""
+
 
 def _column_id(prefix: str, instrument: str) -> str:
     return prefix + instrument.lower().replace(" ", "_").replace("-", "_")
 
 
 def _expert_track(record: SongRecord, instrument: str) -> TrackSummary | None:
+    """An instrument's Expert track, or a vocal part, which has no difficulty."""
     if record.stats is None:
         return None
     return next(
         (
             track
-            for track in record.stats.tracks
-            if track.instrument == instrument and track.difficulty == "Expert"
+            for track in (*record.stats.tracks, *record.stats.vocals)
+            if track.instrument == instrument and track.difficulty in ("Expert", "")
         ),
         None,
     )
@@ -273,6 +287,60 @@ def _multiplier(instrument: str, title: str, visible: bool = True) -> Column:
 
 
 _MULTIPLIER_PREFIX: Final = "sp_"
+
+CHART_DIFFICULTIES: Final = ("Easy", "Medium", "Hard", "Expert")
+"""In the order their badges are drawn, easiest first."""
+CHART_LETTERS: Final = ("E", "M", "H", "X")  # Expert is X, as Easy has E.
+_CHARTED_PREFIX: Final = "charted_"
+
+
+def charted_difficulties(record: SongRecord, instrument: str) -> tuple[bool, ...] | None:
+    """Which difficulties of an instrument have notes, easiest first.
+
+    ``None`` until the notes are read, or if none of its difficulties are charted.
+
+    >>> from backbeat.songs import SongStats
+    >>> song = SongRecord(Path("A/notes.chart"))
+    >>> song.stats = SongStats(tracks=(TrackSummary("Bass", "Expert", 9, 1, 1, 0, 0),))
+    >>> charted_difficulties(song, "Bass"), charted_difficulties(song, "Drums")
+    ((False, False, False, True), None)
+    """
+    if record.stats is None:
+        return None
+    found = {t.difficulty for t in record.stats.tracks if t.instrument == instrument}
+    if not found:
+        return None
+    return tuple(difficulty in found for difficulty in CHART_DIFFICULTIES)
+
+
+def _charted(instrument: str, title: str) -> Column:
+    """The difficulties charted for an instrument, drawn as badges. Hidden at first."""
+
+    def show(record: SongRecord) -> str:  # For searching and copying; badges are drawn.
+        found = charted_difficulties(record, instrument)
+        if found is None:
+            return ""
+        letters = (letter for letter, on in zip(CHART_LETTERS, found, strict=True) if on)
+        return " ".join(letters)
+
+    def sort(record: SongRecord) -> SortKey:
+        found = charted_difficulties(record, instrument)
+        if found is None:
+            return None
+        # By how many are charted, then by the hardest: Expert counts most.
+        bits = sum(1 << n for n, on in enumerate(found) if on)
+        return (0, sum(found) * 16 + bits)
+
+    return Column(
+        _column_id(_CHARTED_PREFIX, instrument),
+        f"{title} diffs",
+        show,
+        sort,
+        None,
+        96,
+        False,
+        charted=instrument,
+    )
 
 
 def _charter_sort(record: SongRecord) -> SortKey:
@@ -337,11 +405,15 @@ COLUMNS: Final[tuple[Column, ...]] = (
     _rating("diff_guitar_coop", "Co-op", visible=False, icons="5-Fret Co-op"),
     _rating("diff_guitarghl", "GHL Guitar", visible=False, icons="6-Fret Guitar"),
     _rating("diff_bassghl", "GHL Bass", visible=False, icons="6-Fret Bass"),
+    _rating("diff_drums_real", "Pro Drums", visible=False, icons="Drums"),
     _rating("diff_vocals", "Vocals", visible=False),  # No icons for vocals.
+    _rating("diff_vocals_harm", "Harmonies", visible=False),
+    # Which difficulties are charted, drawn as badges, one column for each instrument.
+    *(_charted(instrument, title) for instrument, title in INSTRUMENT_COLUMNS),
     # Expert's notes and peak notes per second, a pair for each instrument.
     *(
         column
-        for instrument, title in INSTRUMENT_COLUMNS
+        for instrument, title in (*INSTRUMENT_COLUMNS, *VOCAL_COLUMNS)
         for column in _track_stats(instrument, title)
     ),
     _multiplier("Guitar", "Guitar SP"),
@@ -371,7 +443,9 @@ def column_name(column: Column) -> str:
 COLUMN_IDS: Final = {column.id: number for number, column in enumerate(COLUMNS)}
 MULTIPLIER_COLUMNS: Final = frozenset(c.id for c in COLUMNS if c.id.startswith(_MULTIPLIER_PREFIX))
 """Columns of average star power multipliers, filled in by the background work."""
-TRACK_STAT_COLUMNS: Final = frozenset(c.id for c in COLUMNS if c.id.startswith(("notes_", "nps_")))
+TRACK_STAT_COLUMNS: Final = frozenset(
+    c.id for c in COLUMNS if c.id.startswith(("notes_", "nps_", _CHARTED_PREFIX))
+)
 """Columns of each instrument's notes and density, filled in once the notes are read."""
 
 
@@ -520,6 +594,8 @@ class SongModel(QAbstractTableModel):
                 return None
             name = difficulty_icon(record.value(column.key))
             return None if name is None else (column.icons, name)
+        if role == CHARTED_ROLE:
+            return charted_difficulties(record, column.charted) if column.charted else None
         if role == Qt.ItemDataRole.DecorationRole and column.id == "art":
             art = record.album_art
             if art is not None and self.thumbnails is not None:
@@ -551,6 +627,14 @@ class SongModel(QAbstractTableModel):
                 return "No errors or warnings" + later
             counts = f"{errors:,} errors, {warnings:,} warnings"
             return f"{counts}. Select the song and press Chart errors to see them.{later}"
+        if column.charted:
+            found = charted_difficulties(record, column.charted)
+            if found is None:
+                return None if record.stats else "Not read yet"
+            have = [d for d, on in zip(CHART_DIFFICULTIES, found, strict=True) if on]
+            missing = [d for d, on in zip(CHART_DIFFICULTIES, found, strict=True) if not on]
+            text = f"{column.charted}: {', '.join(have)} charted"
+            return text + (f". Not charted: {', '.join(missing)}" if missing else "")
         lines = []
         if column.icons and column.key and record.value(column.key):
             # The icon hides the number, so say what is in song.ini.
@@ -663,6 +747,10 @@ class RichTextDelegate(QStyledItemDelegate):
         if icon:
             self._paint_icon(painter, option, index, icon)
             return
+        charted = index.data(CHARTED_ROLE)
+        if charted:
+            self._paint_charted(painter, option, index, charted)
+            return
         html = index.data(RICH_ROLE)
         if not html:
             super().paint(painter, option, index)
@@ -717,6 +805,51 @@ class RichTextDelegate(QStyledItemDelegate):
         x = area.x() + (area.width() - width) / 2
         y = area.y() + (area.height() - pixmap.height() / ratio) / 2
         painter.drawPixmap(round(x), round(y), pixmap)
+
+    def _paint_charted(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: Index,
+        charted: tuple[bool, ...],
+    ) -> None:
+        """Draw a badge for each difficulty, easiest first: filled in its colour if
+        charted, a faint outline if not."""
+        item = QStyleOptionViewItem(option)
+        self.initStyleOption(item, index)
+        item.text = ""
+        widget = item.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, item, painter, widget)
+        area = item.rect.adjusted(3, 3, -3, -3)
+        gap = 3
+        size = min(18.0, area.height(), (area.width() - gap * 3) / 4)
+        if size < 6:
+            return
+        x = area.x() + (area.width() - (size * 4 + gap * 3)) / 2
+        y = area.y() + (area.height() - size) / 2
+        faint = QColor(item.palette.color(QPalette.ColorRole.Text))
+        faint.setAlphaF(0.35)
+        font = QFont(item.font)
+        font.setBold(True)
+        font.setPixelSize(max(int(size * 0.6), 6))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setFont(font)
+        for number, (letter, on) in enumerate(zip(CHART_LETTERS, charted, strict=True)):
+            box = QRectF(x + number * (size + gap), y, size, size)
+            colour = DIFFICULTY_COLOURS[number]
+            if on:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(colour)
+                painter.drawRoundedRect(box, 3, 3)
+                painter.setPen(QColor(255, 255, 255))
+            else:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(faint, 1))
+                painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, letter)
+        painter.restore()
 
 
 # --- Sorting and searching

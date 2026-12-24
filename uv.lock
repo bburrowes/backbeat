@@ -102,7 +102,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "chartography", extras = ["viz"], specifier = ">=0.1.1" },
+    { name = "chartography", extras = ["viz"], specifier = ">=0.1.2" },
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "pyside6-essentials", specifier = ">=6.12.1" },
     { name = "sounddevice", specifier = ">=0.5.6" },
@@ -193,11 +193,11 @@ wheels = [
 
 [[package]]
 name = "chartography"
-version = "0.1.1"
+version = "0.1.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/e2/26/e6a4f476da93b64fc426b47ac1f0e035f97c287120ef55fac42f23bb3231/chartography-0.1.1.tar.gz", hash = "sha256:00ec035a8d4bff49aace4530cfa2794ff7ad5eb071254a3171c07a972a7b2ae4", size = 125214, upload-time = "2026-12-22T03:27:48.365Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/90/3b/61cba38691e22d2d047d35de6dad6e48752453b4f5e1b9e6f64682e33e0e/chartography-0.1.2.tar.gz", hash = "sha256:afa7b97821d9b263f95a6b0ffb8f1b634c6fb62ca6e774be08a80d095f2bb9ac", size = 125263, upload-time = "2026-12-24T16:06:04.702Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/20/5b/a937bcebab50d005019adec8504c13a9ec9fb127822cc6b27d299d9e1c98/chartography-0.1.1-py3-none-any.whl", hash = "sha256:6b1541694df83c75d2acda3588bb5a73399d9bf0cf3a02006c9f4662e603da57", size = 149287, upload-time = "2026-12-22T03:27:47.384Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/62/3da17fc8c47bfe4c7f0511bdb27db4b5cc45dab20c9c17d8849f3b4bac43/chartography-0.1.2-py3-none-any.whl", hash = "sha256:ee7e9513df4c0e1c3e394a419b305dfc3fd133eca3007a7bb7e47b793a2c4a7c", size = 149319, upload-time = "2026-12-24T16:06:03.704Z" },
 ]
 
 [package.optional-dependencies]
